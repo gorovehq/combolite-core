@@ -80,6 +80,7 @@ typedef struct cdb_catalog {
     cdb_index_work work;
     uint8_t *page; /* one page buffer */
     int open;      /* body and mirror exist */
+    int batching;  /* while set, catalog ops stage (no per-op commit) -- #65 */
 } cdb_catalog;
 
 /* Binds the catalog to an open pager. page is a page_size buffer; work is
@@ -107,6 +108,23 @@ cdb_status cdb_catalog_set_vector(cdb_catalog *cat, uint64_t store_id, const voi
 /* Records a store's next entry ID without committing (like stage_pool). */
 cdb_status cdb_catalog_stage_next_entry(cdb_catalog *cat, uint64_t store_id,
                                         uint64_t next_entry_id);
+
+/* Atomic catalog batch (#65). Between batch_begin and batch_commit, every
+ * catalog op that would normally commit on its own instead only stages its
+ * writes (records + index pages become dirty pager pages; the catalog root
+ * slot is dirty-marked, exactly as cdb_catalog_stage_pool does) and defers the
+ * pager commit. batch_commit clears the flag and issues the single on-disk
+ * commit that makes the whole batch durable; batch_abort clears the flag
+ * without committing (the caller's rebase then discards the staged pages).
+ *
+ * Scope: only the relational table-create path opens a batch. The flag
+ * defaults to 0, so every other catalog caller (set_vector/set_domain/rename/
+ * drop/field ops/create_store/...) keeps committing per op, unchanged. The
+ * on-disk record format is identical -- only the number of commit points
+ * (many -> one) changes, which is the whole crash-atomicity fix. */
+void cdb_catalog_batch_begin(cdb_catalog *cat);
+cdb_status cdb_catalog_batch_commit(cdb_catalog *cat);
+void cdb_catalog_batch_abort(cdb_catalog *cat);
 
 /* *found is 0 when no live store has that name. */
 cdb_status cdb_catalog_find_store(cdb_catalog *cat, const char *name, size_t len, uint64_t *id,

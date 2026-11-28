@@ -442,6 +442,12 @@ static cdb_status finish(cdb_catalog *cat, uint64_t next_id)
     r.mirror_root = cat->mirror.root;
     r.next_object_id = next_id;
     cdb_pager_set_catroot(cat->pager, &r);
+    /* In a batch (#65), stage only: the catroot is dirty-marked (above) and the
+     * record/index pages are dirty, so the single cdb_catalog_batch_commit at
+     * the end writes them all in one commit. A crash before that commit leaves
+     * nothing durable (no store id consumed, no version==0 remnant). */
+    if (cat->batching)
+        return CDB_OK;
     return cdb_pager_commit(cat->pager);
 }
 
@@ -716,6 +722,25 @@ cdb_status cdb_catalog_stage_next_entry(cdb_catalog *cat, uint64_t store_id, uin
         return s;
     cdb_pager_set_catroot(cat->pager, &cat->pager->catroot);
     return CDB_OK;
+}
+
+void cdb_catalog_batch_begin(cdb_catalog *cat)
+{
+    cat->batching = 1;
+}
+
+cdb_status cdb_catalog_batch_commit(cdb_catalog *cat)
+{
+    cat->batching = 0;
+    /* The one durable commit that makes the whole staged batch atomic. */
+    return cdb_pager_commit(cat->pager);
+}
+
+void cdb_catalog_batch_abort(cdb_catalog *cat)
+{
+    /* No commit: the staged (dirty, uncommitted) pages are discarded by the
+     * caller's rebase on the error path, leaving the archive as before. */
+    cat->batching = 0;
 }
 
 cdb_status cdb_catalog_set_vector(cdb_catalog *cat, uint64_t store_id, const void *settings,

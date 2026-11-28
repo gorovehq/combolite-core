@@ -1782,21 +1782,93 @@ cdb_status cdb_table_create(cdb_db *db, const char *name, size_t len, const cdb_
     return r;
 }
 
-/* #40 FR5 (deferred, documented): creating a table is not a single atomic
- * catalog commit -- the store, its column IDs, the primary-key index and the
- * settings, then the first schema version, are written across more than one
- * commit. A crash mid-create can leave a store whose settings never landed;
- * such a store reads back with version == 0 and is treated as absent/droppable
- * (see table_get / forget, and the version==0 guards). This is a known
- * limitation, not a correctness defect: no partially-created store is ever
- * usable. A fully atomic multi-store catalog commit is future work. */
+/* #40 FR5 / Audit #65 (closed): creating a table is now a single atomic
+ * catalog commit. table_create_in opens a catalog batch
+ * (cdb_catalog_batch_begin) around all of the create's catalog mutations --
+ * the store record, its column (field) IDs, the column-layout index stores,
+ * the primary-key index and the settings, then the first schema version --
+ * which stage without per-op commits, and commits them ALL at once
+ * (cdb_catalog_batch_commit). A crash before that single commit leaves the
+ * archive exactly as before the create began: no store id consumed, no
+ * version == 0 remnant, nothing for reclaim to free. A crash after it leaves a
+ * fully usable table (version >= 1). On any staging error the batch is aborted
+ * and cdb_db_catalog_end's rebase discards the staged pages (fail-closed).
+ *
+ * The version == 0 guards in table_get and the change()/forget path are kept
+ * as defense-in-depth: a crash-interrupted create no longer produces such a
+ * store, but a bare relational store (cdb_db_create_store with no schema) still
+ * reads back version == 0 and must be rejected by catalog ops. */
+static cdb_status table_create_staged(cdb_db *db, const char *name, size_t len,
+                                      const cdb_table_def *def, uint64_t *store, table *t)
+{
+    uint8_t settings[CDB_CATALOG_SETTINGS_MAX];
+    size_t slen;
+    uint64_t existing, pk[CDB_TABLE_MAX_KEY_COLUMNS];
+    int found;
+    unsigned i, j;
+    cdb_status s;
+
+    if ((s = cdb_catalog_find_store(&db->catalog, name, len, &existing, &found)) != CDB_OK)
+        return s;
+    if (found)
+        return CDB_E_EXISTS;
+    /* The store, then its column IDs, then the primary key index and the
+     * settings, then the first schema version -- all staged into one commit. */
+    if ((s = encode_settings(db, t, 1, settings, sizeof settings, &slen)) != CDB_OK
+        || (s = cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_RELATIONAL, settings,
+                                            slen, store))
+               != CDB_OK)
+        return s;
+    for (i = 0; i < def->ncolumns; i++) {
+        if ((s = cdb_catalog_field_id(&db->catalog, *store, def->columns[i].name,
+                                      def->columns[i].name_len, &t->cols[i].id))
+            != CDB_OK)
+            return s;
+        t->cols[i].added = 1;
+        if (def->columns[i].not_null)
+            t->cols[i].not_null = 1;
+    }
+    for (i = 0; i < def->npk; i++) {
+        pk[i] = t->cols[def->primary_key[i]].id;
+        t->cols[def->primary_key[i]].not_null = 1; /* primary-key columns are not-null (spec 9.9) */
+    }
+    t->ncols = def->ncolumns;
+    t->npk = def->npk;
+    memcpy(t->pk, pk, (size_t)def->npk * sizeof pk[0]);
+    /* Columns in field-ID order (IDs were handed out in order, but sort to
+     * be sure). */
+    for (i = 1; i < t->ncols; i++)
+        for (j = i; j > 0 && t->cols[j - 1u].id > t->cols[j].id; j--) {
+            col c = t->cols[j];
+            t->cols[j] = t->cols[j - 1u];
+            t->cols[j - 1u] = c;
+        }
+    t->slot.store_id = *store;
+    db->via_table = 1;
+    s = CDB_OK;
+    if (t->layout == CDB_TABLE_LAYOUT_COLUMN
+        && ((s = cdb_index_create(&t->groups, &db->pager, *store, CDB_INDEX_FLAG_UNIQUE,
+                                  &db->cfg.catalog_work))
+                != CDB_OK
+            || (s = cdb_index_create(&t->pending, &db->pager, *store, CDB_INDEX_FLAG_UNIQUE,
+                                     &db->cfg.catalog_work))
+                   != CDB_OK)) {
+        db->via_table = 0;
+        return s;
+    }
+    if (def->npk > 0)
+        s = add_index(db, *store, t, pk, def->npk, 1, 0);
+    if (s == CDB_OK)
+        s = save(db, *store, t, 1, 1);
+    db->via_table = 0;
+    forget(db, *store);
+    return s;
+}
+
 static cdb_status table_create_in(cdb_db *db, const char *name, size_t len,
                                   const cdb_table_def *def, uint64_t *store)
 {
-    uint8_t settings[CDB_CATALOG_SETTINGS_MAX];
-    size_t slen, used = 0;
-    uint64_t existing, pk[CDB_TABLE_MAX_KEY_COLUMNS];
-    int found;
+    size_t used = 0;
     unsigned i, j;
     table tt; /* about 3.5 KB */
     table *t = &tt;
@@ -1853,60 +1925,16 @@ static cdb_status table_create_in(cdb_db *db, const char *name, size_t len,
             return s;
     if ((s = cdb_db_catalog_begin(db)) != CDB_OK)
         return s;
-    if ((s = cdb_catalog_find_store(&db->catalog, name, len, &existing, &found)) != CDB_OK)
-        return cdb_db_catalog_end(db, s);
-    if (found)
-        return cdb_db_catalog_end(db, CDB_E_EXISTS);
-    /* The store, then its column IDs, then the primary key index and the
-     * settings, then the first schema version. */
-    if ((s = encode_settings(db, t, 1, settings, sizeof settings, &slen)) != CDB_OK
-        || (s = cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_RELATIONAL, settings,
-                                            slen, store))
-               != CDB_OK)
-        return cdb_db_catalog_end(db, s);
-    for (i = 0; i < def->ncolumns; i++) {
-        if ((s = cdb_catalog_field_id(&db->catalog, *store, def->columns[i].name,
-                                      def->columns[i].name_len, &t->cols[i].id))
-            != CDB_OK)
-            return cdb_db_catalog_end(db, s);
-        t->cols[i].added = 1;
-        if (def->columns[i].not_null)
-            t->cols[i].not_null = 1;
-    }
-    for (i = 0; i < def->npk; i++) {
-        pk[i] = t->cols[def->primary_key[i]].id;
-        t->cols[def->primary_key[i]].not_null = 1; /* primary-key columns are not-null (spec 9.9) */
-    }
-    t->ncols = def->ncolumns;
-    t->npk = def->npk;
-    memcpy(t->pk, pk, (size_t)def->npk * sizeof pk[0]);
-    /* Columns in field-ID order (IDs were handed out in order, but sort to
-     * be sure). */
-    for (i = 1; i < t->ncols; i++)
-        for (j = i; j > 0 && t->cols[j - 1u].id > t->cols[j].id; j--) {
-            col c = t->cols[j];
-            t->cols[j] = t->cols[j - 1u];
-            t->cols[j - 1u] = c;
-        }
-    t->slot.store_id = *store;
-    db->via_table = 1;
-    s = CDB_OK;
-    if (t->layout == CDB_TABLE_LAYOUT_COLUMN
-        && ((s = cdb_index_create(&t->groups, &db->pager, *store, CDB_INDEX_FLAG_UNIQUE,
-                                  &db->cfg.catalog_work))
-                != CDB_OK
-            || (s = cdb_index_create(&t->pending, &db->pager, *store, CDB_INDEX_FLAG_UNIQUE,
-                                     &db->cfg.catalog_work))
-                   != CDB_OK)) {
-        db->via_table = 0;
-        return cdb_db_catalog_end(db, s);
-    }
-    if (def->npk > 0)
-        s = add_index(db, *store, t, pk, def->npk, 1, 0);
+    /* #65: stage every catalog mutation of the create, then commit once.
+     * On success the single cdb_catalog_batch_commit is the sole on-disk
+     * commit; on error the batch is aborted and cdb_db_catalog_end's rebase
+     * discards the staged pages, leaving the archive as before the create. */
+    cdb_catalog_batch_begin(&db->catalog);
+    s = table_create_staged(db, name, len, def, store, t);
     if (s == CDB_OK)
-        s = save(db, *store, t, 1, 1);
-    db->via_table = 0;
-    forget(db, *store);
+        s = cdb_catalog_batch_commit(&db->catalog);
+    else
+        cdb_catalog_batch_abort(&db->catalog);
     return cdb_db_catalog_end(db, s);
 }
 

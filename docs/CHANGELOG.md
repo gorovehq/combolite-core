@@ -33,6 +33,21 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Fixed
 
+- **Table creation is now a single atomic catalog commit — no more `version == 0`
+  droppable remnant after a crash (#65; #40 FR5).** Creating a relational table was
+  several catalog commits (the store record, then its column IDs, settings, and
+  schema version); a crash between them left a store whose settings never landed,
+  which read back with `version == 0` and had to be dropped/reclaimed. A catalog
+  **batch** (`cdb_catalog_batch_begin` / `batch_commit`) now stages every mutation
+  of the create and makes them durable in one commit (scoped to the table-create
+  path only; other catalog callers are unchanged). A crash before that commit
+  leaves no store at all — the name is free, a retry succeeds, and reclaim frees 0
+  pages; a crash after it leaves a fully usable table. Proof:
+  `tests/test_table_atomic_create_65.c` runs a deterministic faultenv device-crash
+  sweep over the create and asserts every interrupted create leaves no remnant and
+  a completed one is usable; red→green against per-op commits; full `ctest` green
+  under `core-cpu-debug` (ASan + UBSan).
+
 - **Five more unguarded `(float)` narrowing casts in `src/cdb_math.c` hardened
   against silent overflow (#81, same class as #79/#80; CWE-197/-681).** A computed
   `double` narrowed to `float`, written to `*out`, and returned `CDB_OK` without an
