@@ -34,12 +34,18 @@
     (UINT64_C(1) << 0) /* read-only compatible: vector change logs (14.12.5) */
 #define CDB_FEATURE_IN_STORE_SLOT \
     (UINT64_C(1) << 0) /* incompatible: every page's store ID slot (14.2.7) */
+#define CDB_FEATURE_MULTIPAGE_EXTENT                                                  \
+    (UINT64_C(1) << 1) /* incompatible: overflow large values may live in contiguous  \
+                        * multi-page extents sealed as one unit (ADR-0007 Slice B,    \
+                        * #42 FR4.4). Set lazily the first time an extent is           \
+                        * allocated; a file that never allocates one stays readable    \
+                        * by a build without this feature. */
 
 /* Feature flags this build understands, per class (spec 1.2). Each feature
  * adds its bit here as it is implemented. */
 #define CDB_FEATURES_COMPAT_KNOWN UINT64_C(0)
 #define CDB_FEATURES_ROCOMPAT_KNOWN CDB_FEATURE_RO_VEC_CHANGES
-#define CDB_FEATURES_INCOMPAT_KNOWN CDB_FEATURE_IN_STORE_SLOT
+#define CDB_FEATURES_INCOMPAT_KNOWN (CDB_FEATURE_IN_STORE_SLOT | CDB_FEATURE_MULTIPAGE_EXTENT)
 
 /* Incompatible features every file this build opens must have: the format
  * before them is not supported (spec 14.2.7). cdb_header_create sets them. */

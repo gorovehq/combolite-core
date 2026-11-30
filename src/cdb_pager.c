@@ -233,7 +233,12 @@ static uint32_t page_track(const cdb_pager *p, int overlay)
  * domain_id yet (document, table, link, time-series, vector) — that per-model
  * wiring is the following CR5 slices (see docs/BACKLOG.md). The transient
  * per-page key lives only in key_buf and is wiped on every return path. */
-static cdb_status pager_seal_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay)
+/* Seals buf with h over a frame of span bytes (one page, or a whole extent of
+ * npages*page_size). All the key, salt and track logic is the same as a single
+ * page; only the sealed length differs, so a single header and trailer cover
+ * the whole span as one unit (ADR-0007 Slice B). */
+static cdb_status pager_seal_span(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay,
+                                  size_t span)
 {
     const uint8_t *key = NULL;
     uint8_t key_buf[32];
@@ -272,10 +277,17 @@ static cdb_status pager_seal_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h
         key = p->integrity_key;
     }
 
-    s = cdb_page_seal_crypto(buf, p->page_size, p->fmt, p->order, p->checksum_alg, aead_alg, key,
+    s = cdb_page_seal_crypto(buf, span, p->fmt, p->order, p->checksum_alg, aead_alg, key,
                              page_track(p, overlay), h);
     cdb_crypto_wipe(key_buf, sizeof key_buf);
     return s;
+}
+
+/* Seals a single page: a span of exactly one page. Byte-for-byte the previous
+ * behaviour, so the single-page path is unchanged (AC12). */
+static cdb_status pager_seal_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay)
+{
+    return pager_seal_span(p, buf, h, overlay, p->page_size);
 }
 
 /* Verifies the page in buf and decrypts it when it is encrypted. The
@@ -291,7 +303,8 @@ static cdb_status pager_seal_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h
  * structural decode failure (CDB_E_MALFORMED — e.g. a downgraded salt marker)
  * stays as is; it is already fail-closed and no plaintext is ever returned.
  * The transient domain key in key_buf is wiped on every return path. */
-static cdb_status pager_open_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay)
+static cdb_status pager_open_span(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay,
+                                  size_t span)
 {
     const uint8_t *key = NULL;
     uint8_t key_buf[32];
@@ -299,7 +312,7 @@ static cdb_status pager_open_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h
     int enclave = 0;
     cdb_status s;
 
-    if ((s = cdb_page_peek(buf, p->page_size, p->fmt, p->order, h)) != CDB_OK)
+    if ((s = cdb_page_peek(buf, span, p->fmt, p->order, h)) != CDB_OK)
         return s;
     if (h->domain_id > 0 && p->aead_alg != CDB_AEAD_NONE) {
         enclave = 1;
@@ -319,7 +332,7 @@ static cdb_status pager_open_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h
         key = p->integrity_key;
     }
 
-    s = cdb_page_open_crypto(buf, p->page_size, p->fmt, p->order, p->checksum_alg, aead_alg, key,
+    s = cdb_page_open_crypto(buf, span, p->fmt, p->order, p->checksum_alg, aead_alg, key,
                              page_track(p, overlay), h);
     cdb_crypto_wipe(key_buf, sizeof key_buf);
     /* ADR-002: an enclave page that fails authentication fails closed as a
@@ -327,6 +340,12 @@ static cdb_status pager_open_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h
     if (enclave && s == CDB_E_CORRUPT)
         s = CDB_E_SECURITY;
     return s;
+}
+
+/* Opens a single page: a span of exactly one page. Unchanged behaviour. */
+static cdb_status pager_open_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay)
+{
+    return pager_open_span(p, buf, h, overlay, p->page_size);
 }
 
 /* Seals the image in buf with a fresh sequence number and writes it at phys.
@@ -342,6 +361,49 @@ static cdb_status write_page_at(cdb_pager *p, uint8_t *buf, cdb_page_header *h, 
     if ((s = pager_seal_page(p, buf, h, 0)) != CDB_OK)
         return s;
     return cdb_storage_program(&p->st, phys_offset(p, phys), buf, p->page_size);
+}
+
+/* Seals the image in buf as one extent span of span bytes (a single header and
+ * trailer over the whole run) with a fresh sequence number, and programs it at
+ * physical page phys. The span's physical pages must be freshly allocated (never
+ * part of the committed state), so writing them in place is safe, as for an
+ * append (ADR-0007 Slice B). h->write_seq is set. */
+static cdb_status write_extent_at(cdb_pager *p, uint8_t *buf, cdb_page_header *h, uint64_t phys,
+                                  size_t span)
+{
+    cdb_status s;
+    if (p->guard != NULL && (s = p->guard(p->guard_ctx)) != CDB_OK)
+        return s;
+    if ((s = next_seq(p, &h->write_seq)) != CDB_OK)
+        return s;
+    if ((s = pager_seal_span(p, buf, h, 0, span)) != CDB_OK)
+        return s;
+    return cdb_storage_program(&p->st, phys_offset(p, phys), buf, span);
+}
+
+/* Grants a run of npages physically-contiguous pages. Takes the first reusable
+ * free run large enough, carving npages from its front (and dropping it when it
+ * becomes empty), else grows the file contiguously from the append point. The
+ * grown path cannot fail for space, so a contiguous run is always available;
+ * only the caller's npages bound gates it. */
+static void alloc_phys_run(cdb_pager *p, uint32_t npages, uint64_t *base)
+{
+    size_t i;
+    for (i = 0; i < p->free_len; i++) {
+        cdb_free_extent *x = &p->cfg.free_list[i];
+        if (reusable(p, x->freed_seq) && x->len >= npages) {
+            *base = x->start;
+            x->start += npages;
+            x->len -= npages;
+            if (x->len == 0) {
+                memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
+                p->free_len--;
+            }
+            return;
+        }
+    }
+    *base = p->append_point;
+    p->append_point += npages;
 }
 
 /* Seals buf and writes it at page phys of the overlay (spec 5.9.1). The
@@ -1555,6 +1617,173 @@ cdb_status cdb_pager_lookup(cdb_pager *p, uint64_t lid, cdb_anchor_entry *out)
     cdb_pager_node *leaf;
     size_t slot;
     return entry_get(p, lid, &leaf, &slot, out);
+}
+
+/* -------------------------------------------------------- multi-page extents */
+
+cdb_status cdb_pager_alloc_extent(cdb_pager *p, uint32_t npages, uint64_t *base_lid)
+{
+    cdb_pager_node *leaf;
+    cdb_anchor_entry e;
+    size_t slot;
+    uint64_t lid, base;
+    cdb_status s;
+
+    if (p == NULL || base_lid == NULL)
+        return CDB_E_INVALID_ARG;
+    if (p->read_only)
+        return CDB_E_READ_ONLY;
+    /* Extents are an archive-only format; the overlay keeps its single-page
+     * layout (fail closed so the caller falls back to a chain). */
+    if (p->private_mode)
+        return CDB_E_STATE;
+    /* Bound the span (CWE-190): a single page is not an extent, and a run above
+     * the cap is refused rather than driving an oversized allocation. */
+    if (npages < 2 || npages > CDB_EXTENT_MAX_PAGES)
+        return CDB_E_OUT_OF_BUDGET;
+
+    /* Do the fallible steps (lid, leaf, ancestors) before consuming physical
+     * pages, so a failure never leaves an orphaned run. */
+    if ((s = cdb_pager_alloc(p, &lid)) != CDB_OK)
+        return s;
+    if ((s = entry_get(p, lid, &leaf, &slot, &e)) != CDB_OK)
+        return s;
+    if ((s = load_ancestors(p, leaf)) != CDB_OK)
+        return s;
+
+    alloc_phys_run(p, npages, &base);
+    e.phys = base;
+    e.size_log2 = (uint8_t)p->hs.record.default_page_log2;
+    e.state = CDB_ANCHOR_LIVE;
+    e.extent_len = (uint16_t)npages;
+    if ((s = entry_set(p, leaf, slot, &e)) != CDB_OK)
+        return s;
+
+    /* Advertise the format the first time an extent exists, carried into the
+     * next commit header (header.c keeps it; an old build then refuses the file
+     * via the unknown-incompatible check). */
+    p->hs.record.incompat_flags |= CDB_FEATURE_MULTIPAGE_EXTENT;
+    p->dirty = 1;
+    *base_lid = lid;
+    return CDB_OK;
+}
+
+cdb_status cdb_pager_free_extent(cdb_pager *p, uint64_t base_lid)
+{
+    cdb_pager_node *leaf;
+    cdb_anchor_entry e;
+    size_t slot;
+    cdb_status s;
+
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    if (p->read_only)
+        return CDB_E_READ_ONLY;
+    if ((s = entry_get(p, base_lid, &leaf, &slot, &e)) != CDB_OK)
+        return s;
+    if (e.state != CDB_ANCHOR_LIVE && e.state != CDB_ANCHOR_PRIVATE)
+        return CDB_E_NOT_FOUND;
+    if (e.extent_len < 2)
+        return CDB_E_INVALID_ARG; /* a single page: use cdb_pager_free */
+    if ((s = load_ancestors(p, leaf)) != CDB_OK)
+        return s;
+    /* The whole run returns to the free-space list as one range; free_push
+     * coalesces it exactly as the single-page free path does. */
+    if (!p->private_mode && (s = free_push(p, e.phys, e.extent_len)) != CDB_OK)
+        return s;
+    e.phys = 0;
+    e.state = CDB_ANCHOR_RELEASED;
+    e.extent_len = 0;
+    cache_invalidate(p, base_lid);
+    return entry_set(p, leaf, slot, &e);
+}
+
+cdb_status cdb_pager_write_extent(cdb_pager *p, uint64_t base_lid, uint32_t npages,
+                                  const cdb_page_header *tmpl, const void *payload, size_t len)
+{
+    cdb_anchor_entry e;
+    cdb_page_header h;
+    size_t span, cap;
+    cdb_status s;
+
+    if (p == NULL || tmpl == NULL || (payload == NULL && len != 0))
+        return CDB_E_INVALID_ARG;
+    if (p->read_only)
+        return CDB_E_READ_ONLY;
+    if (p->private_mode)
+        return CDB_E_STATE;
+    if (npages < 2 || npages > CDB_EXTENT_MAX_PAGES)
+        return CDB_E_INVALID_ARG;
+    if (p->cfg.extent_scratch == NULL)
+        return CDB_E_STATE;
+    span = (size_t)npages * p->page_size;
+    if (span > p->cfg.extent_scratch_size)
+        return CDB_E_BUFFER_TOO_SMALL;
+    cap = cdb_page_capacity(p->fmt, span);
+    if (cap == 0 || len > cap)
+        return CDB_E_INVALID_ARG;
+    if ((s = cdb_pager_lookup(p, base_lid, &e)) != CDB_OK)
+        return s;
+    if (e.state != CDB_ANCHOR_LIVE || e.extent_len != npages)
+        return CDB_E_STATE;
+
+    memset(p->cfg.extent_scratch, 0, span);
+    if (len)
+        memcpy(p->cfg.extent_scratch + payload_off(p), payload, len);
+    h = *tmpl;
+    h.logical_id = base_lid;
+    h.payload_len = (uint32_t)len;
+    s = write_extent_at(p, p->cfg.extent_scratch, &h, e.phys, span);
+    if (s == CDB_OK)
+        cache_invalidate(p, base_lid);
+    return s;
+}
+
+cdb_status cdb_pager_read_extent(cdb_pager *p, uint64_t base_lid, uint32_t npages,
+                                 cdb_page_header *h, const uint8_t **body, size_t *vlen)
+{
+    cdb_anchor_entry e;
+    cdb_page_header hh;
+    size_t span, cap;
+    cdb_status s;
+
+    if (p == NULL || h == NULL || body == NULL || vlen == NULL)
+        return CDB_E_INVALID_ARG;
+    *body = NULL;
+    *vlen = 0;
+    /* Treat extent_len as untrusted: an out-of-range value is a forged/corrupt
+     * entry, rejected before it sizes the read (CWE-20/CWE-190). */
+    if (npages < 2 || npages > CDB_EXTENT_MAX_PAGES)
+        return CDB_E_CORRUPT;
+    if (p->cfg.extent_scratch == NULL)
+        return CDB_E_STATE;
+    span = (size_t)npages * p->page_size;
+    if (span > p->cfg.extent_scratch_size)
+        return CDB_E_BUFFER_TOO_SMALL;
+    if ((s = cdb_pager_lookup(p, base_lid, &e)) != CDB_OK)
+        return s;
+    if (e.state != CDB_ANCHOR_LIVE)
+        return CDB_E_NOT_FOUND;
+    if (e.extent_len != npages || e.phys < p->data_start)
+        return CDB_E_CORRUPT;
+
+    /* Read and verify the whole span as one sealed unit. A short read (fewer
+     * than npages pages durable) or a tag/CRC mismatch fails closed; no value
+     * bytes are exposed until the span verifies (FR8). */
+    if ((s = cdb_storage_read(&p->st, phys_offset(p, e.phys), p->cfg.extent_scratch, span))
+        != CDB_OK)
+        return s == CDB_E_TRUNCATED ? CDB_E_CORRUPT : s;
+    if ((s = pager_open_span(p, p->cfg.extent_scratch, &hh, 0, span)) != CDB_OK)
+        return s;
+    if (hh.logical_id != base_lid)
+        return CDB_E_CORRUPT;
+    cap = cdb_page_capacity(p->fmt, span);
+    if (cap == 0 || hh.payload_len > cap)
+        return CDB_E_CORRUPT;
+    *h = hh;
+    *body = p->cfg.extent_scratch + payload_off(p);
+    *vlen = hh.payload_len;
+    return CDB_OK;
 }
 
 /* Writes one dirty node's two copies at the given pages, then points its

@@ -175,6 +175,7 @@ cdb_add_test(test_blob)
 cdb_add_test(test_blob_dedup)
 cdb_add_test(test_reclaim)
 cdb_add_test(test_overflow_nib)
+cdb_add_test(test_overflow_extent_B)
 cdb_add_test(test_audit)
 # --- #37: crypto RNG env-routing + commit-signature verification + audit taxonomy ---
 cdb_add_test(test_crypto_rng_env)
