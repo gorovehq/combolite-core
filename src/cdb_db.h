@@ -432,6 +432,14 @@ typedef struct cdb_tx_mark {
     uint32_t stage_removals;
     size_t stage_idx_used;
     int stage_idx_overflow;
+    /* Audit #67: the open transaction's count of non-journaled straight-through
+     * state changes (time-series retention, enclave/key/RBAC/trigger) applied
+     * strictly before this mark was taken. A rollback to this mark is admitted
+     * only when the live tx_nonjournaled_count still equals this snapshot; a
+     * crossing (a non-journaled change after the mark) that a rollback cannot
+     * faithfully undo makes cdb_tx_rollback_to refuse (CDB_E_STATE) rather than
+     * silently leave the change applied. */
+    uint32_t nonjournaled_count;
 } cdb_tx_mark;
 
 /* Maximum store mutations in one transaction that can hold a pending post-commit
@@ -474,6 +482,16 @@ typedef struct cdb_db {
         tx_deltas;    /* data records the open transaction has written, not counting dropped ones */
     uint32_t tx_data; /* data records journaled, dropped ones included: the next ordinal (14.4.9) */
     uint32_t tx_ndrops; /* ranges in tx_drops, in ordinal order */
+    /* Audit #67: count of non-journaled straight-through state changes the open
+     * transaction has applied (time-series retention, enclave create/open,
+     * master/enclave key rotation, RBAC register-principal/grant-role, trigger
+     * register/unregister). Reset to 0 at tx begin/commit/abort (bound 1:1 to
+     * in_tx); incremented by 1 only on a successful, in-tx, state-mutating op;
+     * monotonic within a tx (never decremented). A savepoint captures it
+     * (cdb_tx_mark.nonjournaled_count); cdb_tx_rollback_to refuses a rollback to
+     * a mark it no longer equals (a non-journaled change crossed the mark). All
+     * reads/writes occur under db_lock, single-writer. */
+    uint32_t tx_nonjournaled_count;
     int tx_has_revision; /* F2 (#54): the open tx mutated a document/table store, so its
                           * commit emits one CDB_AUDIT_REVISION governance event */
     cdb_tx_drop tx_drops[CDB_TX_MAX_DROPS];

@@ -2290,6 +2290,7 @@ static cdb_status tx_begin_locked(cdb_db *db, cdb_durability durability)
     db->tx_deltas = 0;
     db->tx_data = 0;
     db->tx_ndrops = 0;
+    db->tx_nonjournaled_count = 0; /* #67: fresh non-journaled-crossing count per tx */
     db->tx_has_revision = 0; /* F2 (#54): reset per transaction */
     db->n_crdt_pend = 0;
     db->n_crdt_rec_pend = 0; /* #38: staged convergence records are per transaction */
@@ -3146,6 +3147,7 @@ static cdb_status tx_commit_locked(cdb_db *db)
     if (db->tx_deltas == 0) {
         s = db->failed ? CDB_OK : append_abort(db);
         db->in_tx = 0;
+        db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
         return s;
     }
 
@@ -3155,6 +3157,7 @@ static cdb_status tx_commit_locked(cdb_db *db)
          * records, so neither replay nor another process's scan counts it. */
         cdb_status as = db->failed ? CDB_OK : append_abort(db);
         db->in_tx = 0;
+        db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
         if (as != CDB_OK)
             return as;
         /* A rejected writer moves to the current archive at once, so its
@@ -3165,6 +3168,7 @@ static cdb_status tx_commit_locked(cdb_db *db)
         return s;
     }
     db->in_tx = 0;
+    db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
 
     /* Build and append the commit record (spec 14.4.4). Its presence in
      * the journal is what makes the transaction count at replay. The commit
@@ -3331,6 +3335,7 @@ cdb_status cdb_tx_abort(cdb_db *db)
     }
     s = append_abort(db);
     db->in_tx = 0;
+    db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
     db->n_pending_triggers = 0; /* #35: aborted mutations fire no triggers */
     db_unlock(db);
     return s;
@@ -3357,6 +3362,10 @@ cdb_status cdb_tx_savepoint(cdb_db *db, cdb_tx_mark *mark)
         mark->stage_removals = db->stage_removals;
         mark->stage_idx_used = db->stage_idx_used;
         mark->stage_idx_overflow = db->stage_idx_overflow;
+        /* #67: snapshot the non-journaled-change count (pure read under db_lock).
+         * cdb_tx_rollback_to admits a rollback to this mark only while the live
+         * count still equals this snapshot. */
+        mark->nonjournaled_count = db->tx_nonjournaled_count;
     }
     db_unlock(db);
     return s;
@@ -3396,11 +3405,19 @@ void cdb_stage_idx_rewind(cdb_db *db, size_t used, int overflow)
  * 14.4.9): a rollback record names the dropped ordinals for replay, the
  * in-memory ranges let the transaction's own reads skip them, and the
  * staging goes back to what it was at the mark. */
-/* #42 FR4.2 DEFER: a rollback to a savepoint undoes only journaled data
- * records (dropped as ranges below). It does NOT undo non-journaled state
- * written straight through after the mark — time-series retention settings,
- * enclave/key/RBAC and trigger changes; undoing those is future work
- * (documented, not changed; docs/BACKLOG.md). */
+/* #42 FR4.2 / #67: a rollback to a savepoint undoes only journaled data records
+ * (dropped as ranges below). It still does NOT *undo* non-journaled state written
+ * straight through after the mark — time-series retention settings, enclave create
+ * /open, master/enclave key rotation, RBAC register-principal/grant-role and
+ * trigger register/unregister. Previously such a rollback SUCCEEDED yet silently
+ * left that change applied (a silent, incorrect rollback). As of #67 it now FAILS
+ * CLOSED: a rollback to a mark crossed by a non-journaled change is REFUSED with
+ * CDB_E_STATE and changes nothing (see the tx_nonjournaled_count check below), so
+ * no rollback ever reports success while leaving post-mark state applied. The op
+ * itself stays allowed; only the un-undoable rollback is refused. TRUE REVERSAL
+ * of those non-journaled changes remains future work (documented, not implemented;
+ * docs/BACKLOG.md). A rollback NOT crossed by a non-journaled change behaves exactly
+ * as before. */
 cdb_status cdb_tx_rollback_to(cdb_db *db, const cdb_tx_mark *mark)
 {
     cdb_tx_drop drops[CDB_TX_MAX_DROPS];
@@ -3411,6 +3428,17 @@ cdb_status cdb_tx_rollback_to(cdb_db *db, const cdb_tx_mark *mark)
     db_lock(db);
     if (usable(db) != CDB_OK || !db->in_tx || mark->tx_id != db->tx_id
         || mark->off > db->journal.end || mark->data > db->tx_data) {
+        db_unlock(db);
+        return CDB_E_STATE;
+    }
+    /* #67 fail-closed: if a non-journaled straight-through change happened in the
+     * interval (mark, now], the live count no longer equals the mark's snapshot.
+     * Such a rollback cannot faithfully undo everything after the mark, so refuse
+     * it (CDB_E_STATE) BEFORE dropping any record — change nothing, leave the
+     * transaction open and consistent. This is a pure compare with no side effect:
+     * repeating it yields CDB_E_STATE every time. A rollback not so crossed
+     * (counts equal) proceeds exactly as before. The read is under db_lock. */
+    if (db->tx_nonjournaled_count != mark->nonjournaled_count) {
         db_unlock(db);
         return CDB_E_STATE;
     }
@@ -4289,6 +4317,19 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
 
 static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
 
+/* Audit #67: record one non-journaled straight-through state change on an op's
+ * successful, state-mutating path. Counts only inside an open transaction
+ * (outside one there is no savepoint to protect, so the count is irrelevant) and
+ * is monotonic within the tx (never decremented). The caller holds db_lock, so
+ * the read-and-increment is single-writer. A later cdb_tx_rollback_to to a mark
+ * taken before this call then refuses (CDB_E_STATE) rather than report success
+ * while leaving the change applied. Never called on a read-only or failed path. */
+static inline void tx_note_nonjournaled(cdb_db *db)
+{
+    if (db != NULL && db->in_tx)
+        db->tx_nonjournaled_count++;
+}
+
 cdb_status cdb_db_create_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref)
 {
     cdb_status r;
@@ -4341,6 +4382,7 @@ static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const ch
         return s;
 
     db->enclaves[free_idx].in_use = 1;
+    tx_note_nonjournaled(db); /* #67: non-journaled enclave state change */
     return CDB_OK;
 }
 
@@ -4395,6 +4437,10 @@ static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char
         return s;
 
     db->enclaves[idx].in_use = 1;
+    /* #67: open_enclave mutates non-journaled in-memory enclave state (enclave_id,
+     * key_version, key material, in_use) that a savepoint rollback cannot undo —
+     * unlike the read-only cdb_db_check_key_rotation — so it is a counted site. */
+    tx_note_nonjournaled(db);
     return CDB_OK;
 }
 
@@ -4471,6 +4517,7 @@ static cdb_status db_rotate_master_key_in(cdb_db *db, const char *new_master_key
      * best-effort so a failed audit append cannot undo a completed rotation. */
     db_governance_audit(db, CDB_AUDIT_KEY_OP, 0, 0, CDB_GOV_SUBOP_MASTER_KEY);
 
+    tx_note_nonjournaled(db); /* #67: non-journaled master-key rotation state change */
     return CDB_OK;
 }
 
@@ -4522,8 +4569,10 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
     s = enclave_set_key(db, idx, raw_key);
 
     cdb_crypto_wipe(raw_key, sizeof raw_key);
-    if (s == CDB_OK)
+    if (s == CDB_OK) {
         cdb_pager_cache_wipe_domain(&db->pager, enclave_id);
+        tx_note_nonjournaled(db); /* #67: non-journaled enclave-key rotation state change */
+    }
     return s;
 }
 
@@ -4581,6 +4630,7 @@ static cdb_status db_register_principal_in(cdb_db *db, uint64_t principal_id, ui
                 db->rbac_grants[i].tenant_id = tenant_id;
                 if (pubkey != NULL)
                     memcpy(db->rbac_grants[i].pubkey, pubkey, 33);
+                tx_note_nonjournaled(db); /* #67: non-journaled RBAC principal update */
                 return CDB_OK;
             }
         } else if (free_idx == -1) {
@@ -4601,6 +4651,7 @@ static cdb_status db_register_principal_in(cdb_db *db, uint64_t principal_id, ui
     db->rbac_grants[free_idx].perms = 0;
     db->rbac_grants[free_idx].in_use = 1;
     db->num_grants++;
+    tx_note_nonjournaled(db); /* #67: non-journaled RBAC principal registration */
     return CDB_OK;
 }
 
@@ -4632,6 +4683,7 @@ static cdb_status db_grant_role_in(cdb_db *db, uint64_t principal_id, uint32_t r
             if (db->rbac_grants[i].principal_id == principal_id
                 && db->rbac_grants[i].scope == scope_store_or_enclave) {
                 db->rbac_grants[i].perms |= perm_mask;
+                tx_note_nonjournaled(db); /* #67: non-journaled RBAC role grant update */
                 return CDB_OK;
             }
         } else if (free_idx == -1) {
@@ -4647,6 +4699,7 @@ static cdb_status db_grant_role_in(cdb_db *db, uint64_t principal_id, uint32_t r
     db->rbac_grants[free_idx].perms = perm_mask;
     db->rbac_grants[free_idx].in_use = 1;
     db->num_grants++;
+    tx_note_nonjournaled(db); /* #67: non-journaled RBAC role grant */
     return CDB_OK;
 }
 
@@ -4714,10 +4767,14 @@ static cdb_status db_trigger_register_in(cdb_db *db, const char *name, size_t na
                                          uint64_t store_id, uint8_t events, const char *proc_name,
                                          size_t proc_len, uint8_t max_depth)
 {
+    cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
-    return cdb_trigger_register(&db->triggers, name, name_len, store_id, events, proc_name,
-                                proc_len, max_depth);
+    s = cdb_trigger_register(&db->triggers, name, name_len, store_id, events, proc_name, proc_len,
+                             max_depth);
+    if (s == CDB_OK)
+        tx_note_nonjournaled(db); /* #67: non-journaled trigger registration */
+    return s;
 }
 
 static cdb_status db_trigger_unregister_in(cdb_db *db, const char *name, size_t name_len);
@@ -4733,9 +4790,13 @@ cdb_status cdb_db_trigger_unregister(cdb_db *db, const char *name, size_t name_l
 
 static cdb_status db_trigger_unregister_in(cdb_db *db, const char *name, size_t name_len)
 {
+    cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
-    return cdb_trigger_unregister(&db->triggers, name, name_len);
+    s = cdb_trigger_unregister(&db->triggers, name, name_len);
+    if (s == CDB_OK)
+        tx_note_nonjournaled(db); /* #67: non-journaled trigger unregistration */
+    return s;
 }
 
 cdb_status cdb_db_register_proc(cdb_db *db, const char *name, size_t name_len,

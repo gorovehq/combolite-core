@@ -33,6 +33,25 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Fixed
 
+- **Savepoint rollback no longer silently keeps non-journaled state changes — it
+  now fails closed (#67; #42 FR4.2).** `cdb_tx_rollback_to` undoes journaled data
+  records after a savepoint mark, but non-journaled changes written straight
+  through after the mark (time-series retention, enclave create/open, master /
+  enclave key rotation, RBAC register-principal / grant-role, trigger register /
+  unregister) could not be undone — so a rollback that spanned one *succeeded* yet
+  left it applied, an incorrect rollback. A per-transaction crossing counter
+  (`tx_nonjournaled_count`, snapshotted into each `cdb_tx_mark`) now records such
+  changes; a rollback to a mark crossed by one returns `CDB_E_STATE` and changes
+  nothing, rather than silently half-rolling-back. A rollback not crossed by a
+  non-journaled change, and a change made *before* the mark, behave exactly as
+  before. (Truly reversing those changes remains future work; this closes the
+  silent-incorrect-rollback hole fail-closed.) Proof:
+  `tests/test_savepoint_nonjournaled_67.c` — crossed→refused, data-only→succeeds,
+  pre-mark→no-block, per-op-site increments only on success in a tx, read-only /
+  out-of-tx don't increment, sequential savepoints detect crossings independently,
+  refusal idempotent, and stale/null/malformed marks rejected. red→green on the
+  refusal; full `ctest` green under `core-cpu-debug` (ASan + UBSan).
+
 - **Table creation is now a single atomic catalog commit — no more `version == 0`
   droppable remnant after a crash (#65; #40 FR5).** Creating a relational table was
   several catalog commits (the store record, then its column IDs, settings, and

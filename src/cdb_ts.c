@@ -1219,8 +1219,16 @@ static cdb_status ts_set_retention_in(cdb_db *db, uint64_t store, uint64_t serie
             return s;
     }
     t->dirty = 1;
-    if (db->in_tx)
+    if (db->in_tx) {
         t->touched_tx = db->tx_id;
+        /* #67: retention is written straight to the series index (non-journaled),
+         * so a savepoint rollback cannot undo it. Record the crossing under
+         * db_lock (held by cdb_ts_set_retention) so cdb_tx_rollback_to refuses a
+         * rollback to a mark taken before this change rather than silently keeping
+         * it applied. Monotonic within the tx; this is the successful mutating
+         * path only. */
+        db->tx_nonjournaled_count++;
+    }
     return CDB_OK;
 }
 
