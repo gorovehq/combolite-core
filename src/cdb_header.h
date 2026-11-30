@@ -40,12 +40,22 @@
                         * #42 FR4.4). Set lazily the first time an extent is           \
                         * allocated; a file that never allocates one stays readable    \
                         * by a build without this feature. */
+#define CDB_FEATURE_PAGE_ZONES                                                          \
+    (UINT64_C(1) << 2) /* incompatible: the file is laid out as contiguous page-size   \
+                        * zones resolved through a header-anchored zone table           \
+                        * (ADR-0008 Slice C1). Set only on a page_mode==1 file; a       \
+                        * page_mode==0 uniform file never sets it and stays readable     \
+                        * by a build without this feature. KNOWN-only (not REQUIRED):    \
+                        * an old build whose KNOWN mask lacks the bit refuses a zoned    \
+                        * file (incompat & ~KNOWN != 0 => CDB_E_UNSUPPORTED), exactly    \
+                        * as for MULTIPAGE_EXTENT. */
 
 /* Feature flags this build understands, per class (spec 1.2). Each feature
  * adds its bit here as it is implemented. */
 #define CDB_FEATURES_COMPAT_KNOWN UINT64_C(0)
 #define CDB_FEATURES_ROCOMPAT_KNOWN CDB_FEATURE_RO_VEC_CHANGES
-#define CDB_FEATURES_INCOMPAT_KNOWN (CDB_FEATURE_IN_STORE_SLOT | CDB_FEATURE_MULTIPAGE_EXTENT)
+#define CDB_FEATURES_INCOMPAT_KNOWN \
+    (CDB_FEATURE_IN_STORE_SLOT | CDB_FEATURE_MULTIPAGE_EXTENT | CDB_FEATURE_PAGE_ZONES)
 
 /* Incompatible features every file this build opens must have: the format
  * before them is not supported (spec 14.2.7). cdb_header_create sets them. */
@@ -64,6 +74,7 @@ typedef struct cdb_companion_slot {
  * ignores it, so the structure is forward/backward compatible. */
 #define CDB_REGION_FEATURE_NONE 0u
 #define CDB_REGION_FEATURE_WRITESET_RING 1u /* reconciled-write-set ring (#60 B1, spec 14.22) */
+#define CDB_REGION_FEATURE_PAGE_ZONES 2u /* page-size zone table (ADR-0008 C1, spec 14.1.6) */
 
 typedef struct cdb_region_anchor {
     uint8_t feature_index;

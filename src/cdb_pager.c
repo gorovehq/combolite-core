@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "combolite/cdb_crypto.h"
+#include "cdb_crc32c.h"
 #include "cdb_endian.h"
 #include "cdb_pager.h"
 
@@ -116,10 +117,193 @@ static uint64_t tree_capacity(const cdb_pager *p, unsigned depth)
     return cap;
 }
 
-/* Byte offset in the file of physical page number phys. */
+/* -------------------------------------------------------- zone table (ADR-0008 C1) */
+
+/* Functional core for zoned-file resolution: pure, no I/O, reentrant over an
+ * immutable snapshot. This is what makes concurrent resolution lock-free and
+ * trivially correct -- the search and multiply touch only read-only bytes.
+ *
+ * On-disk zone table ("CZ01"): a self-describing, CRC-protected byte image (not
+ * a sealed page frame), mirroring the write-set-ring region so it reads verbatim
+ * from the committed header snapshot. Layout (fields in the file's byte order):
+ *
+ *   0  magic "CZ01"                           (4)
+ *   4  zone_count u16  (1..CDB_PAGER_ZONE_MAX) (2)
+ *   6  pad u16 (=0)                            (2)
+ *   8  entries[zone_count] x 28:
+ *        first_phys u64, npages u64, base_byte u64, page_log2 u8, pad[3]=0
+ *   .. crc32c u32 over bytes [0, crc_off)      (4)
+ *
+ * CDB_PAGER_ZONE_MAX keeps the whole table <= 8 + 8*28 + 4 = 236 bytes (one
+ * page), so it reads without mapping the file (microcontroller-safe) and the
+ * bounded page sizes keep every resolve multiply inside uint64_t. */
+#define ZONE_MAGIC_0 'C'
+#define ZONE_MAGIC_1 'Z'
+#define ZONE_MAGIC_2 '0'
+#define ZONE_MAGIC_3 '1'
+#define ZONE_HDR_BYTES 8u
+#define ZONE_ENTRY_BYTES 28u
+#define ZONE_CRC_BYTES 4u
+
+/* Bytes a table of count zones occupies. */
+static size_t zone_table_len(unsigned count)
+{
+    return ZONE_HDR_BYTES + (size_t)count * ZONE_ENTRY_BYTES + ZONE_CRC_BYTES;
+}
+
+/* Overflow-checked span of a zone: npages pages of 1<<page_log2 bytes starting
+ * at base_byte. Returns 1 and sets *end_byte to base_byte + span when both the
+ * span and the sum stay within uint64_t; 0 otherwise (CWE-190 guard, AC7). */
+static int zone_mul_ok(uint64_t npages, uint8_t page_log2, uint64_t base_byte, uint64_t *end_byte)
+{
+    uint64_t psize = (uint64_t)1 << page_log2;
+    uint64_t span;
+    if (npages == 0)
+        return 0;
+    if (npages > UINT64_MAX / psize)
+        return 0; /* npages * psize would overflow */
+    span = npages * psize;
+    if (base_byte > UINT64_MAX - span)
+        return 0; /* base_byte + span would overflow */
+    *end_byte = base_byte + span;
+    return 1;
+}
+
+size_t cdb_pager_zone_table_encode(uint8_t *out, size_t cap, const cdb_zone *zones, unsigned count,
+                                   cdb_byte_order order)
+{
+    size_t len, body, i;
+    if (out == NULL || zones == NULL || count == 0 || count > CDB_PAGER_ZONE_MAX)
+        return 0;
+    len = zone_table_len(count);
+    if (cap < len)
+        return 0;
+    memset(out, 0, len);
+    out[0] = ZONE_MAGIC_0;
+    out[1] = ZONE_MAGIC_1;
+    out[2] = ZONE_MAGIC_2;
+    out[3] = ZONE_MAGIC_3;
+    cdb_store_u16(out + 4, (uint16_t)count, order); /* bytes 6..7 (pad) stay zero */
+    for (i = 0; i < count; i++) {
+        uint8_t *e = out + ZONE_HDR_BYTES + i * ZONE_ENTRY_BYTES;
+        cdb_store_u64(e, zones[i].first_phys, order);
+        cdb_store_u64(e + 8, zones[i].npages, order);
+        cdb_store_u64(e + 16, zones[i].base_byte, order);
+        e[24] = zones[i].page_log2; /* bytes 25..27 (pad) stay zero */
+    }
+    body = ZONE_HDR_BYTES + (size_t)count * ZONE_ENTRY_BYTES;
+    cdb_store_u32(out + body, cdb_crc32c(out, body), order);
+    return len;
+}
+
+/* Parses and verifies a zone-table image into an immutable snapshot. Every
+ * failure fails closed with CDB_E_CORRUPT and never a half-built snapshot: the
+ * CRC, the bound on zone_count, the per-zone page-size bound, strict order and
+ * contiguity, the header-derived zone 0, and the overflow bound are all checked
+ * before the table is trusted. default_page_log2 is the header's default: zone 0
+ * must match it (header-derivable, ADR-0008 D1). */
+static cdb_status zone_table_decode(const uint8_t *in, size_t len, cdb_byte_order order,
+                                    uint8_t default_page_log2, cdb_zone_snapshot *out)
+{
+    unsigned count, i;
+    uint64_t next_phys = 0, next_byte = 0;
+    size_t body;
+
+    if (in == NULL || out == NULL || len < zone_table_len(1))
+        return CDB_E_CORRUPT;
+    if (in[0] != ZONE_MAGIC_0 || in[1] != ZONE_MAGIC_1 || in[2] != ZONE_MAGIC_2
+        || in[3] != ZONE_MAGIC_3)
+        return CDB_E_CORRUPT;
+    count = cdb_load_u16(in + 4, order);
+    if (count == 0 || count > CDB_PAGER_ZONE_MAX)
+        return CDB_E_CORRUPT; /* bounded entry count (AC9) */
+    if (len != zone_table_len(count))
+        return CDB_E_CORRUPT;
+    if (cdb_load_u16(in + 6, order) != 0)
+        return CDB_E_CORRUPT; /* reserved pad must be zero */
+    body = ZONE_HDR_BYTES + (size_t)count * ZONE_ENTRY_BYTES;
+    if (cdb_load_u32(in + body, order) != cdb_crc32c(in, body))
+        return CDB_E_CORRUPT; /* torn / tampered table (AC4) */
+
+    memset(out, 0, sizeof *out);
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = in + ZONE_HDR_BYTES + i * ZONE_ENTRY_BYTES;
+        cdb_zone *z = &out->z[i];
+        uint64_t end_byte;
+        z->first_phys = cdb_load_u64(e, order);
+        z->npages = cdb_load_u64(e + 8, order);
+        z->base_byte = cdb_load_u64(e + 16, order);
+        z->page_log2 = e[24];
+        if (e[25] != 0 || e[26] != 0 || e[27] != 0)
+            return CDB_E_CORRUPT;
+        if (z->page_log2 < CDB_PAGER_ZONE_PAGE_LOG2_MIN
+            || z->page_log2 > CDB_PAGER_ZONE_PAGE_LOG2_MAX)
+            return CDB_E_CORRUPT;
+        /* Strictly ordered, contiguous and non-overlapping; base_byte must equal
+         * the running cumulative offset, so the precomputation cannot lie. */
+        if (z->first_phys != next_phys || z->base_byte != next_byte)
+            return CDB_E_CORRUPT;
+        if (!zone_mul_ok(z->npages, z->page_log2, z->base_byte, &end_byte))
+            return CDB_E_CORRUPT; /* overflow bound (AC7) */
+        next_phys = z->first_phys + z->npages;
+        if (next_phys < z->first_phys)
+            return CDB_E_CORRUPT; /* phys-count wrap */
+        next_byte = end_byte;
+    }
+    /* Zone 0 is header-derivable (ADR-0008 D1): the region page lives here and
+     * is resolved by the uniform rule before the table is parsed. */
+    if (out->z[0].first_phys != 0 || out->z[0].base_byte != 0
+        || out->z[0].page_log2 != default_page_log2)
+        return CDB_E_CORRUPT;
+    out->count = count;
+    out->zoned = 1;
+    return CDB_OK;
+}
+
+/* Binary-searches the ordered zone table for the zone containing phys. O(log z),
+ * read-only, no lock. Returns NULL when phys falls in no zone. */
+static const cdb_zone *zone_for_phys(const cdb_zone_snapshot *s, uint64_t phys)
+{
+    unsigned lo = 0, hi = s->count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2u;
+        const cdb_zone *z = &s->z[mid];
+        if (phys < z->first_phys)
+            hi = mid;
+        else if (phys >= z->first_phys + z->npages)
+            lo = mid + 1u;
+        else
+            return z;
+    }
+    return NULL;
+}
+
+/* Resolves phys to a byte offset through the zone table. Returns 1 and sets
+ * *byte on success, 0 when phys is outside every zone. The multiply is bounded
+ * (local < npages, and base_byte + npages*(1<<page_log2) was validated at
+ * decode), so it cannot overflow uint64_t. */
+static int zone_resolve(const cdb_zone_snapshot *s, uint64_t phys, uint64_t *byte)
+{
+    const cdb_zone *z = zone_for_phys(s, phys);
+    if (z == NULL)
+        return 0;
+    *byte = z->base_byte + (phys - z->first_phys) * ((uint64_t)1 << z->page_log2);
+    return 1;
+}
+
+/* Byte offset in the file of physical page number phys. For a uniform file this
+ * is the O(1) fast path phys * page_size (byte-for-byte unchanged). For a zoned
+ * file it resolves through the published immutable snapshot, lock-free; a phys
+ * outside every zone yields UINT64_MAX so the ensuing read/program fails closed
+ * rather than mis-resolving. */
 static uint64_t phys_offset(const cdb_pager *p, uint64_t phys)
 {
-    return phys * (uint64_t)p->page_size;
+    uint64_t byte;
+    if (!p->zones.zoned)
+        return phys * (uint64_t)p->page_size;
+    if (zone_resolve(&p->zones, phys, &byte))
+        return byte;
+    return UINT64_MAX;
 }
 
 /* -------------------------------------------------------- sequences */
@@ -978,6 +1162,30 @@ static cdb_status grow(cdb_pager *p)
 
 /* -------------------------------------------------------- open/create */
 
+/* Loads and verifies the page-size zone table for a page_mode==1 file into the
+ * pager's immutable snapshot (p->zones). FAIL-CLOSED: the zone feature must be
+ * advertised locally, and an absent, short, out-of-range or CRC-failing table
+ * yields CDB_E_CORRUPT -- the file never resolves against an unverified table.
+ * Uses p->scratch via the region read, so it must run after setup carves it. */
+static cdb_status load_zone_table(cdb_pager *p)
+{
+    uint8_t buf[256]; /* >= zone_table_len(CDB_PAGER_ZONE_MAX) = 236 */
+    size_t len = 0;
+    cdb_status s;
+
+    /* A page_mode==1 file must carry the incompat gate this build requires;
+     * without it the layout is ambiguous -> refuse rather than resolve. (An old
+     * build already refuses the file through the KNOWN mask.) */
+    if (!(p->hs.record.incompat_flags & CDB_FEATURE_PAGE_ZONES))
+        return CDB_E_CORRUPT;
+    s = cdb_pager_read_zone_region(p, &p->st, &p->hs, buf, sizeof buf, &len);
+    if (s != CDB_OK)
+        return CDB_E_CORRUPT; /* absent / short / out-of-range: never resolve */
+    if (zone_table_decode(buf, len, p->order, p->hs.record.default_page_log2, &p->zones) != CDB_OK)
+        return CDB_E_CORRUPT;
+    return CDB_OK;
+}
+
 /* Derives the pager's geometry from the committed header record (already in
  * p->hs) and carves the caller's arena into node images and scratch pages.
  * Errors: CDB_E_UNSUPPORTED for settings this build cannot handle yet
@@ -1007,12 +1215,13 @@ static cdb_status setup(cdb_pager *p, const cdb_storage *st, const cdb_pager_con
         p->fmt = CDB_PAGE_FMT_FULL32;
         p->addr_width = 4;
     }
-    /* #42 FR4.3 DEFER: variable / per-store page sizes are unsupported unless
-     * every page-size field equals the default; a non-default range or page
-     * mode fails closed. Documented, not changed (docs/BACKLOG.md). */
-    if (r->min_page_log2 != r->default_page_log2 || r->max_page_log2 != r->default_page_log2
-        || r->page_mode != 0)
-        return CDB_E_UNSUPPORTED; /* per-store page sizes come later */
+    /* #42 FR4.3 DEFER: a per-store page-size RANGE (min/max != default) is still
+     * unsupported (that is C3). page_mode 0 (uniform) and page_mode 1 (zoned,
+     * ADR-0008 C1) are both accepted here; a higher page_mode fails closed. */
+    if (r->min_page_log2 != r->default_page_log2 || r->max_page_log2 != r->default_page_log2)
+        return CDB_E_UNSUPPORTED; /* per-store page-size range comes later (C3) */
+    if (r->page_mode > 1)
+        return CDB_E_UNSUPPORTED;
     if (r->checksum_alg != CDB_CHECKSUM_CRC32C)
         return CDB_E_UNSUPPORTED;
     cap = cdb_page_capacity(p->fmt, p->page_size);
@@ -1055,6 +1264,18 @@ static cdb_status setup(cdb_pager *p, const cdb_storage *st, const cdb_pager_con
     p->scratch = cfg->arena + p->node_count * per_node;
     p->page2 = p->scratch + p->page_size;
 
+    /* Uniform resolution by default: a single implicit zone, so phys_offset
+     * takes the O(1) fast path phys * page_size (byte-for-byte unchanged, no
+     * regression). A page_mode==1 file replaces this snapshot with the verified
+     * zone table below, once the scratch page the region read uses is carved. */
+    memset(&p->zones, 0, sizeof p->zones);
+    p->zones.zoned = 0;
+    p->zones.count = 1;
+    p->zones.z[0].first_phys = 0;
+    p->zones.z[0].npages = 0; /* unused while zoned == 0 */
+    p->zones.z[0].base_byte = 0;
+    p->zones.z[0].page_log2 = r->default_page_log2;
+
     /* Optional data page cache in caller memory. */
     p->cache_slots = NULL;
     p->cache_count = 0;
@@ -1077,6 +1298,15 @@ static cdb_status setup(cdb_pager *p, const cdb_storage *st, const cdb_pager_con
                 p->cache_slots[i].page = page_mem + i * p->page_size;
             }
         }
+    }
+
+    /* Zoned file: replace the implicit uniform zone with the verified table.
+     * Fail closed on any problem -- a page_mode==1 file never resolves against
+     * an absent or corrupt table. */
+    if (r->page_mode == 1) {
+        cdb_status zs = load_zone_table(p);
+        if (zs != CDB_OK)
+            return zs;
     }
 
     return CDB_OK;
@@ -1515,6 +1745,12 @@ cdb_status cdb_pager_read(cdb_pager *p, uint64_t lid, uint8_t *page, cdb_page_he
         return s;
     if (e.state != CDB_ANCHOR_LIVE && e.state != CDB_ANCHOR_PRIVATE)
         return CDB_E_NOT_FOUND;
+    /* ADR-0008 C1 (AC5): on a zoned file the leaf's recorded page-size class must
+     * match the zone owning its physical page. A mismatch is a stale or forged
+     * entry -> fail closed, never a span resolved at the wrong size. A no-op for
+     * a uniform file (every page is the default size), so no regression. */
+    if (e.state == CDB_ANCHOR_LIVE && (s = cdb_pager_zone_check(p, e.phys, e.size_log2)) != CDB_OK)
+        return s;
 
     if (p->cache_slots != NULL && p->cache_count > 0) {
         size_t set_idx = (size_t)((lid * 2654435761ULL) % (uint64_t)p->cache_sets);
@@ -2256,4 +2492,154 @@ cdb_status cdb_pager_wsring_publish(cdb_pager *p, const uint8_t *region, size_t 
         (void)free_push(p, old_phys, 1);
     p->dirty = 1;
     return CDB_OK;
+}
+
+/* -------------------------------------------------- page-size zone table (ADR-0008 C1) */
+
+cdb_status cdb_pager_zone_table_decode(const uint8_t *in, size_t len, cdb_byte_order order,
+                                       uint8_t default_page_log2, cdb_zone_snapshot *out)
+{
+    return zone_table_decode(in, len, order, default_page_log2, out);
+}
+
+cdb_status cdb_pager_resolve_phys(const cdb_pager *p, uint64_t phys, uint64_t *byte)
+{
+    if (p == NULL || byte == NULL)
+        return CDB_E_INVALID_ARG;
+    if (!p->zones.zoned) {
+        *byte = phys * (uint64_t)p->page_size;
+        return CDB_OK;
+    }
+    if (zone_resolve(&p->zones, phys, byte))
+        return CDB_OK;
+    return CDB_E_CORRUPT; /* phys in no zone: fail closed, never a mis-resolved offset */
+}
+
+cdb_status cdb_pager_zone_check(const cdb_pager *p, uint64_t phys, uint8_t size_log2)
+{
+    const cdb_zone *z;
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    if (!p->zones.zoned)
+        return CDB_OK; /* uniform: every page is the default size */
+    z = zone_for_phys(&p->zones, phys);
+    if (z == NULL)
+        return CDB_E_CORRUPT;
+    return z->page_log2 == size_log2 ? CDB_OK : CDB_E_CORRUPT;
+}
+
+cdb_status cdb_pager_read_zone_region(const cdb_pager *p, const cdb_storage *archive_st,
+                                      const cdb_header_state *hs, uint8_t *buf, size_t cap,
+                                      size_t *len)
+{
+    cdb_region_anchor a;
+    size_t rlen;
+    cdb_status s;
+
+    if (len != NULL)
+        *len = 0;
+    if (p == NULL || archive_st == NULL || hs == NULL || buf == NULL || len == NULL)
+        return CDB_E_INVALID_ARG;
+    if (!cdb_header_region_find(&hs->record, CDB_REGION_FEATURE_PAGE_ZONES, &a))
+        return CDB_E_NOT_FOUND; /* absent anchor: the conservative gate applies */
+    /* One pinned page; a size that does not fit the page or the caller's buffer,
+     * or a page below the data area, is a cannot-read -> fail closed. */
+    rlen = a.size_hint;
+    if (rlen == 0 || rlen > p->page_size || rlen > cap || a.anchor < p->data_start)
+        return CDB_E_CORRUPT;
+    /* The region page lives in zone 0, resolved by the uniform rule (phys *
+     * 1<<default_page_log2) before the table is parsed: this is what breaks the
+     * bootstrap chicken-and-egg (ADR-0008 D1). At open time p->zones.zoned is 0,
+     * so phys_offset already applies that rule; afterwards a zone-0 phys resolves
+     * identically, so the read is correct either way. */
+    s = cdb_storage_read(archive_st, phys_offset(p, a.anchor), buf, rlen);
+    if (s != CDB_OK)
+        return s == CDB_E_TRUNCATED ? CDB_E_CORRUPT : s; /* short / torn -> reject */
+    *len = rlen;
+    return CDB_OK;
+}
+
+cdb_status cdb_pager_zones_publish(cdb_pager *p, const uint8_t *region, size_t len)
+{
+    uint64_t old_phys = 0, new_phys;
+    cdb_region_anchor a;
+    cdb_status s;
+
+    if (p == NULL || region == NULL)
+        return CDB_E_INVALID_ARG;
+    if (p->read_only || p->private_mode)
+        return CDB_E_STATE; /* only the baton holder publishes (spec 5.9.1) */
+    if (len == 0 || len > p->page_size)
+        return CDB_E_INVALID_ARG;
+    if (cdb_header_region_find(&p->hs.record, CDB_REGION_FEATURE_PAGE_ZONES, &a))
+        old_phys = a.anchor;
+
+    /* Copy-on-write: a fresh page in zone 0, so a committer reading the old
+     * anchor from a still-pinned snapshot keeps seeing intact bytes. */
+    new_phys = alloc_phys(p);
+    if (p->guard != NULL && (s = p->guard(p->guard_ctx)) != CDB_OK)
+        return s;
+    if ((s = cdb_storage_program(&p->st, phys_offset(p, new_phys), region, len)) != CDB_OK)
+        return s;
+    if (!cdb_header_region_set(&p->hs.record, CDB_REGION_FEATURE_PAGE_ZONES, new_phys,
+                               (uint32_t)len))
+        return CDB_E_STATE; /* no anchor slot free: stays unadvertised (conservative) */
+    if (old_phys != 0 && old_phys >= p->data_start)
+        (void)free_push(p, old_phys, 1);
+    p->dirty = 1;
+    return CDB_OK;
+}
+
+cdb_status cdb_pager_zone_establish_2(cdb_pager *p, uint8_t z1_page_log2, uint64_t z0_npages,
+                                      uint64_t z1_npages)
+{
+    uint8_t img[256]; /* >= zone_table_len(CDB_PAGER_ZONE_MAX) */
+    cdb_zone zones[2];
+    uint64_t z0_byte_span, end_byte;
+    size_t len;
+    cdb_status s;
+
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    if (p->read_only || p->private_mode || p->dirty)
+        return CDB_E_STATE; /* establish on a clean, writable, committed file only */
+    if (z1_page_log2 < CDB_PAGER_ZONE_PAGE_LOG2_MIN || z1_page_log2 > CDB_PAGER_ZONE_PAGE_LOG2_MAX)
+        return CDB_E_INVALID_ARG;
+    if (z0_npages == 0 || z1_npages == 0)
+        return CDB_E_INVALID_ARG;
+    /* Zone 0 must hold everything already written plus the region page this
+     * publish allocates; the subsequent commit also stays within zone 0. The
+     * caller gives zone 0 generous room (no allocator runs into zone 1 in C1). */
+    if (z0_npages <= p->append_point)
+        return CDB_E_INVALID_ARG;
+    if (!zone_mul_ok(z0_npages, p->hs.record.default_page_log2, 0, &z0_byte_span))
+        return CDB_E_INVALID_ARG;
+
+    zones[0].first_phys = 0;
+    zones[0].npages = z0_npages;
+    zones[0].base_byte = 0;
+    zones[0].page_log2 = p->hs.record.default_page_log2;
+    zones[1].first_phys = z0_npages;
+    zones[1].npages = z1_npages;
+    zones[1].base_byte = z0_byte_span;
+    zones[1].page_log2 = z1_page_log2;
+    if (!zone_mul_ok(z1_npages, z1_page_log2, z0_byte_span, &end_byte))
+        return CDB_E_INVALID_ARG; /* second zone would overflow uint64_t */
+
+    len = cdb_pager_zone_table_encode(img, sizeof img, zones, 2u, p->order);
+    if (len == 0)
+        return CDB_E_INVALID_ARG;
+    if ((s = cdb_pager_zones_publish(p, img, len)) != CDB_OK)
+        return s;
+    /* Flip the file to zoned and advertise the gate; the publish rooted the
+     * anchor and set p->dirty, so the commit makes page_mode, the feature bit
+     * and the region all durable together (publish-after-sync). */
+    p->hs.record.page_mode = 1;
+    p->hs.record.incompat_flags |= CDB_FEATURE_PAGE_ZONES;
+    p->dirty = 1;
+    if ((s = cdb_pager_commit(p)) != CDB_OK)
+        return s;
+    /* Make this handle resolve through the just-published table (a reopen would
+     * reach the same snapshot through setup's load_zone_table). */
+    return load_zone_table(p);
 }
