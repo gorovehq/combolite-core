@@ -13,6 +13,27 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Zoned-file byte resolution — the foundation for per-store / variable page sizes
+  (#65/#67; ADR-0008 slice C1 of 3).** A file was addressed with one page size
+  (`phys × page_size`). A file may now be **zoned**: partitioned into contiguous
+  page-size zones described by a header-anchored, CRC-protected **zone table**
+  (`CDB_REGION_FEATURE_PAGE_ZONES`, published after sync like the write-set ring). A
+  physical page resolves to a byte offset through the table
+  (`base_byte + (phys − first_phys) × page_size`), found by binary search —
+  **lock-free and read-mostly** against a published immutable snapshot, so many
+  concurrent agents resolve offsets without contending. `page_mode 0` (uniform) stays
+  the O(1) `phys × page_size` fast path, byte-for-byte unchanged; the
+  `CDB_FEATURE_PAGE_ZONES` **incompatible** flag gates a zoned file (old builds refuse
+  it). Fail-closed: a torn/CRC-failing zone table, or a leaf `size_log2` that disagrees
+  with its zone, fails the open (`CDB_E_CORRUPT`); bounded page sizes and zone counts
+  keep every resolve multiply inside `uint64_t`. Proof:
+  `tests/test_zoned_resolution_C1.c` — uniform unchanged, two-zone resolution + page
+  round-trip, torn-table fail-closed, header-derivable zone 0, leaf/zone mismatch,
+  feature-flag gating, overflow bound, bounded entry count, and a concurrent-resolution
+  smoke. red→green on the zoned math; full `ctest` green under `core-cpu-debug`
+  (ASan + UBSan). (The per-zone allocator and the per-store page-size API are slices C2
+  and C3.)
+
 - **Large values can be stored in contiguous multi-page extents (#65/#67; ADR-0007
   slice B).** An overflow / large value was stored as a chain of single pages, each
   carrying a next-page pointer. The pager now grants a contiguous run of pages

@@ -184,7 +184,12 @@ static void test_feature_classes(void)
     h.rocompat_flags = 0x2;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_header_check_features(&h, &ro));
     TEST_ASSERT_TRUE(ro);
-    h.incompat_flags |= 0x4;
+    /* Bit 2 (CDB_FEATURE_PAGE_ZONES, ADR-0008 C1) is now a KNOWN incompatible
+     * feature, so a file advertising it is accepted (not refused). */
+    h.incompat_flags |= CDB_FEATURE_PAGE_ZONES;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_header_check_features(&h, &ro));
+    /* A still-unknown incompatible bit is refused. */
+    h.incompat_flags |= UINT64_C(1) << 40;
     TEST_ASSERT_EQUAL_INT(CDB_E_UNSUPPORTED, cdb_header_check_features(&h, &ro));
 }
 
