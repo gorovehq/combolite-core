@@ -228,6 +228,23 @@ typedef struct cdb_pager {
      * by a publish. For a uniform (page_mode==0) file, zones.zoned is 0 and
      * resolution is byte-for-byte the previous phys * page_size. */
     cdb_zone_snapshot zones;
+    /* Zone-aware allocation (ADR-0008 C2). In-memory only, never persisted.
+     *
+     * alloc_zi is the current allocation target zone (the page-size class a new
+     * data page/extent is carved from); 0 is the default-size zone and the only
+     * value a uniform file ever uses, so uniform allocation is byte-for-byte as
+     * before. C3 will set it from a store's page size; a test sets it directly
+     * through cdb_pager_alloc_target.
+     *
+     * uf[] is the per-zone used frontier: the first unallocated page inside each
+     * zone's [first_phys, first_phys+npages) range. It is derived, not stored:
+     * recovered at open from append_point and the zone table by the contiguity
+     * rule (a zone wholly above append_point is empty, the one containing it is
+     * at the frontier, one wholly below is full/reuse-only). Appending in zone Z
+     * advances uf[Z] independently of every other zone, so unrelated writers do
+     * not serialise on one shared counter. */
+    unsigned alloc_zi;
+    uint64_t uf[CDB_PAGER_ZONE_MAX];
 } cdb_pager;
 
 /* Returns bytes needed for a data page cache of n_pages pages. */
@@ -492,5 +509,29 @@ size_t cdb_pager_zone_table_encode(uint8_t *out, size_t cap, const cdb_zone *zon
  * snapshot. Exposed so a test can prove each rejection directly. */
 cdb_status cdb_pager_zone_table_decode(const uint8_t *in, size_t len, cdb_byte_order order,
                                        uint8_t default_page_log2, cdb_zone_snapshot *out);
+
+/* Zone-aware allocation (ADR-0008 Slice C2). Allocation draws a page/extent from
+ * one page-size zone's own free space and frontier, so an allocation in zone A
+ * never scans, consumes or coalesces zone B's free space (independence). Freeing
+ * returns a page/run to its own zone and coalesces only within it. There is no
+ * new lock and no shared hot free structure: this is the single-writer-baton
+ * model, not lock-free multi-thread allocation (C1 resolution stays lock-free).
+ * C3 (the per-store page-size create API that selects a zone from a store's page
+ * size) is deferred; today the target zone is set directly below. */
+
+/* Sets the allocation target zone (the page-size class the next data page/extent
+ * is carved from). zone_index 0 is always valid (the default-size zone); any
+ * other index is valid only for a zoned file and must be below zones.count.
+ * FAIL-CLOSED: an out-of-range index is rejected (CDB_E_INVALID_ARG) and the
+ * target is left unchanged. */
+cdb_status cdb_pager_alloc_target(cdb_pager *p, unsigned zone_index);
+
+/* Reports a zone's free-space accounting as an independence oracle: *pages is the
+ * total free pages and *extents the number of free-list entries that belong to
+ * zone_index's range (either may be NULL). Read-only; it never mutates the list.
+ * Allocating in another zone must leave these byte-identical. CDB_E_INVALID_ARG
+ * for an out-of-range zone_index (as cdb_pager_alloc_target). */
+cdb_status cdb_pager_zone_free_pages(const cdb_pager *p, unsigned zone_index, uint64_t *pages,
+                                     uint64_t *extents);
 
 #endif

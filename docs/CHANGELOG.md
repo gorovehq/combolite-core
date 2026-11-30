@@ -13,6 +13,31 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Zone-aware, independence-preserving page allocation (#65/#67; ADR-0008 slice
+  C2 of 3).** C1 landed zoned byte *resolution*; allocation was still global. A
+  data page (or extent) is now drawn from **one page-size zone's own free space
+  and frontier**, is labelled with that zone's size class, and is freed back to
+  that zone (coalescing only within it) — so an allocation in zone A never scans,
+  consumes, or coalesces zone B's free space. This **independence** (no shared hot
+  free structure, no new lock — the single-writer-baton model, not lock-free
+  multi-thread allocation) is what lets the allocator stay scalable as zones and
+  stores grow, and keeps unrelated writers from false-conflicting on one global
+  free list. The allocation target is a page-size zone (`cdb_pager_alloc_target`;
+  C3 will set it from a store's page size); a full zone **grows fault-consistently**
+  — it extends at the file frontier, or opens a new same-size zone, published after
+  sync like the C1 zone table, so a crash mid-grow leaves no partial zone. A new
+  per-zone free-space oracle (`cdb_pager_zone_free_pages`) reports a zone's free
+  accounting for the independence proof. `page_mode 0` (uniform) allocation is
+  byte-for-byte unchanged, and a non-zero target zone is rejected on a uniform file
+  (`CDB_E_INVALID_ARG`); C1 resolution stays lock-free. An anchor leaf now records
+  the **owning zone's** size class (not the file default) so the read-path
+  size-class check agrees with the zone the page came from. Proof:
+  `tests/test_zoned_alloc_C2.c` — zone-aware frontier placement + size class
+  (red→green against a global allocator), round-trip in each zone, cross-zone
+  independence via the oracle, per-zone reuse isolation, per-zone coalesce,
+  fault-consistent grow, uniform unchanged, and target fail-closed. C3 (the
+  per-store page-size create API) is the remaining slice.
+
 - **Zoned-file byte resolution — the foundation for per-store / variable page sizes
   (#65/#67; ADR-0008 slice C1 of 3).** A file was addressed with one page size
   (`phys × page_size`). A file may now be **zoned**: partitioned into contiguous

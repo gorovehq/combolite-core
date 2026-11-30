@@ -339,28 +339,335 @@ static int reusable(const cdb_pager *p, uint64_t freed)
     return freed < p->hs.record.committed_seq && (p->reuse_below == 0 || freed < p->reuse_below);
 }
 
-/* Physical page for a new write: the lowest reusable free page, else the
- * append point. */
-static uint64_t alloc_phys(cdb_pager *p)
+/* -------------------------------------------------------- zone-aware allocation (ADR-0008 C2)
+ *
+ * C1 shipped zoned *resolution*; allocation was still global (one free_list +
+ * one append_point every writer shared). C2 makes allocation zone-aware and,
+ * crucially, zone-INDEPENDENT: an allocation for zone A reads and mutates only
+ * zone A's slice of the (unchanged on-disk) free list and only zone A's used
+ * frontier uf[A], so it never scans, consumes or coalesces zone B's free
+ * space. That is the independence property this slice exists for -- it removes
+ * the shared hot structure that serialised unrelated writers and manufactured
+ * cross-zone false conflicts in the commit/write-set path (#60). It is NOT a
+ * new lock and NOT lock-free multi-thread allocation: the model stays
+ * single-writer-baton (one writer at a time); C1 resolution stays lock-free.
+ *
+ * A uniform (page_mode==0) file has no zones: every zone-aware path branches to
+ * the original global body, so uniform allocation is byte-for-byte unchanged.
+ *
+ * DEFER-NOTE (C3): a store cannot yet pick a page size; the allocation target
+ * zone is set directly via cdb_pager_alloc_target. The per-store page-size
+ * create API that selects a zone from a store's page size is C3. */
+
+/* The sub-range [*lo, *hi) of the sorted free list whose extents belong to zone
+ * zi -- i.e. whose start lies in [first_phys, first_phys+npages). Zones are
+ * contiguous and non-overlapping and (by free_push's straddle guard) a free
+ * extent never crosses a boundary, so this slice is exactly zone zi's free
+ * space, found by two binary searches. O(log n), read-only. */
+static void zone_free_view(const cdb_pager *p, unsigned zi, size_t *lo, size_t *hi)
 {
-    size_t i;
-    /* The list is sorted by start, so the first eligible extent holds the
-     * lowest reusable page. Take its first page and shrink it (or drop it
-     * when it becomes empty). */
-    for (i = 0; i < p->free_len; i++) {
+    uint64_t z0 = p->zones.z[zi].first_phys;
+    uint64_t z1 = z0 + p->zones.z[zi].npages;
+    size_t a, b, L, R;
+    for (L = 0, R = p->free_len; L < R;) {
+        size_t m = L + (R - L) / 2u;
+        if (p->cfg.free_list[m].start < z0)
+            L = m + 1u;
+        else
+            R = m;
+    }
+    a = L;
+    for (R = p->free_len; L < R;) {
+        size_t m = L + (R - L) / 2u;
+        if (p->cfg.free_list[m].start < z1)
+            L = m + 1u;
+        else
+            R = m;
+    }
+    b = L;
+    *lo = a;
+    *hi = b;
+}
+
+/* Whether phys is the first page of a zone other than zone 0: the junctions
+ * free_push must never coalesce across. Zone 0 starts at 0 and is not a coalesce
+ * barrier. Always 0 for a uniform file, so the free-list guards below are inert
+ * there (AC9). */
+static int at_zone_boundary(const cdb_pager *p, uint64_t phys)
+{
+    unsigned i;
+    if (!p->zones.zoned)
+        return 0;
+    for (i = 1; i < p->zones.count; i++)
+        if (p->zones.z[i].first_phys == phys)
+            return 1;
+    return 0;
+}
+
+/* The page-size class (log2) of the zone that owns physical page phys -- the
+ * value an anchor leaf must record so the read-path zone_check (AC5) agrees with
+ * the zone the page was allocated from (ADR-0008 C2: zone-aware allocation must
+ * label its pages with the target zone's size class, not the file default). For
+ * a uniform file every page is the default size. A phys in no zone falls back to
+ * the default; allocation only ever hands back an in-zone phys, and the
+ * authoritative rejection of a genuine mis-placement stays with zone_check. */
+static uint8_t zone_log2_at(const cdb_pager *p, uint64_t phys)
+{
+    unsigned i;
+    if (p->zones.zoned) {
+        for (i = 0; i < p->zones.count; i++)
+            if (phys >= p->zones.z[i].first_phys
+                && phys < p->zones.z[i].first_phys + p->zones.z[i].npages)
+                return p->zones.z[i].page_log2;
+    }
+    return (uint8_t)p->hs.record.default_page_log2;
+}
+
+/* Whether [start, start+len) would cross a zone boundary (a boundary strictly
+ * inside the span). A single page cannot; a run never should, because
+ * alloc_phys_run_z never spans a zone. Rejected as corruption in free_push.
+ * Inert for a uniform file. */
+static int range_straddles_boundary(const cdb_pager *p, uint64_t start, uint64_t len)
+{
+    unsigned i;
+    if (!p->zones.zoned)
+        return 0;
+    for (i = 1; i < p->zones.count; i++) {
+        uint64_t b = p->zones.z[i].first_phys;
+        if (b > start && b - start < len)
+            return 1;
+    }
+    return 0;
+}
+
+/* Grows the page-size class of zone zi by at least want pages, so a subsequent
+ * frontier allocation in the grown zone *gzi succeeds. Two mechanisms, both made
+ * durable fault-consistently through C1's publish-after-sync contract (the new
+ * zone table becomes visible only once the next commit's step-1 barrier has made
+ * it durable, so a crash mid-create leaves the old table and trims the appended
+ * pages -> the zone is absent, never partial):
+ *
+ *  - frontier-extend: when zi is the last zone and its end is the file frontier
+ *    (append_point), simply enlarge its npages; no other zone's base_byte moves.
+ *  - open-new: otherwise append a brand-new same-class zone at the end of the
+ *    current last zone (contiguity), reserving its pages at the file frontier.
+ *
+ * The region page the publish writes is allocated in zone 0 (may_grow=0), so a
+ * grow never re-enters another grow. FAIL-CLOSED: at CDB_PAGER_ZONE_MAX, on an
+ * overflow of the span/frontier, or on a publish error -> CDB_E_OUT_OF_BUDGET
+ * (or the publish status), with p->zones rolled back. */
+static cdb_status zone_grow(cdb_pager *p, unsigned zi, uint64_t want, unsigned *gzi)
+{
+    cdb_zone_snapshot save = p->zones;
+    cdb_zone_snapshot ns = p->zones;
+    unsigned last = ns.count - 1u;
+    uint8_t cls = ns.z[zi].page_log2;
+    uint64_t end_byte;
+    uint8_t img[256]; /* >= zone_table_len(CDB_PAGER_ZONE_MAX) = 236 */
+    size_t len;
+    cdb_status s;
+
+    if (want == 0)
+        return CDB_E_OUT_OF_BUDGET;
+    if (zi == last && ns.z[zi].first_phys + ns.z[zi].npages == p->append_point) {
+        /* Frontier-extend the last zone. */
+        uint64_t new_np = ns.z[zi].npages + want;
+        if (new_np < ns.z[zi].npages)
+            return CDB_E_OUT_OF_BUDGET; /* page-count wrap (CWE-190) */
+        if (!zone_mul_ok(new_np, cls, ns.z[zi].base_byte, &end_byte))
+            return CDB_E_OUT_OF_BUDGET; /* span overflow */
+        ns.z[zi].npages = new_np;
+        *gzi = zi;
+    } else {
+        /* Open a new same-class zone at the end of the current last zone. */
+        unsigned ni = ns.count;
+        uint64_t total = ns.z[last].first_phys + ns.z[last].npages;
+        uint64_t base;
+        if (ni >= CDB_PAGER_ZONE_MAX)
+            return CDB_E_OUT_OF_BUDGET; /* zone table full: fail closed, never reuse */
+        if (total < ns.z[last].first_phys)
+            return CDB_E_OUT_OF_BUDGET;
+        if (!zone_mul_ok(ns.z[last].npages, ns.z[last].page_log2, ns.z[last].base_byte, &base))
+            return CDB_E_OUT_OF_BUDGET;
+        if (!zone_mul_ok(want, cls, base, &end_byte))
+            return CDB_E_OUT_OF_BUDGET;
+        ns.z[ni].first_phys = total;
+        ns.z[ni].npages = want;
+        ns.z[ni].base_byte = base;
+        ns.z[ni].page_log2 = cls;
+        ns.count = ni + 1u;
+        *gzi = ni;
+    }
+
+    len = cdb_pager_zone_table_encode(img, sizeof img, ns.z, ns.count, p->order);
+    if (len == 0)
+        return CDB_E_OUT_OF_BUDGET;
+    p->zones = ns; /* publish reads only zone 0, unchanged, so this is safe either way */
+    if (*gzi == ns.count - 1u && *gzi != zi) {
+        /* New zone: its frontier starts empty at its first page, and the file
+         * frontier must cover up to it so its pages sit above append_point. */
+        p->uf[*gzi] = ns.z[*gzi].first_phys;
+        if (p->append_point < ns.z[*gzi].first_phys)
+            p->append_point = ns.z[*gzi].first_phys;
+    }
+    s = cdb_pager_zones_publish(p, img, len);
+    if (s != CDB_OK) {
+        p->zones = save; /* uncommitted; a reopen recovers the old committed table */
+        return s;
+    }
+    return CDB_OK;
+}
+
+/* Carves one physical page from zone zi: the lowest reusable free page in zone
+ * zi's slice, else the zone's frontier, else (may_grow) grow the zone. For a
+ * uniform file this is the original global body (lowest reusable free page, else
+ * append_point++), byte-for-byte, and may_grow is irrelevant.
+ *
+ * FAIL-CLOSED: a target zone index out of range is corruption; an exhausted zone
+ * with may_grow==0 (the metadata/commit path, which must never open a zone and
+ * so never re-enter a commit) returns CDB_E_OUT_OF_BUDGET exactly as the
+ * pre-slice list-full path. */
+static cdb_status alloc_phys_z(cdb_pager *p, unsigned zi, int may_grow, uint64_t *phys)
+{
+    size_t i, lo, hi;
+    uint64_t zend;
+
+    if (!p->zones.zoned) {
+        /* Original body: the list is sorted by start, so the first eligible
+         * extent holds the lowest reusable page. */
+        for (i = 0; i < p->free_len; i++) {
+            cdb_free_extent *x = &p->cfg.free_list[i];
+            if (reusable(p, x->freed_seq)) {
+                uint64_t ph = x->start;
+                x->start++;
+                if (--x->len == 0) {
+                    memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
+                    p->free_len--;
+                }
+                *phys = ph;
+                return CDB_OK;
+            }
+        }
+        *phys = p->append_point++;
+        return CDB_OK;
+    }
+
+    if (zi >= p->zones.count)
+        return CDB_E_CORRUPT;
+    zone_free_view(p, zi, &lo, &hi);
+    for (i = lo; i < hi; i++) {
         cdb_free_extent *x = &p->cfg.free_list[i];
         if (reusable(p, x->freed_seq)) {
-            uint64_t phys = x->start;
+            uint64_t ph = x->start;
             x->start++;
             if (--x->len == 0) {
                 memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
                 p->free_len--;
             }
-            return phys;
+            *phys = ph;
+            return CDB_OK;
         }
     }
-    /* Nothing reusable: grow the file by one page. */
-    return p->append_point++;
+    zend = p->zones.z[zi].first_phys + p->zones.z[zi].npages;
+    if (p->uf[zi] < zend) {
+        *phys = p->uf[zi]++;
+        if (p->uf[zi] > p->append_point)
+            p->append_point = p->uf[zi];
+        return CDB_OK;
+    }
+    if (may_grow) {
+        unsigned gzi;
+        cdb_status s = zone_grow(p, zi, 1u, &gzi);
+        if (s != CDB_OK)
+            return s;
+        zend = p->zones.z[gzi].first_phys + p->zones.z[gzi].npages;
+        if (p->uf[gzi] < zend) {
+            *phys = p->uf[gzi]++;
+            if (p->uf[gzi] > p->append_point)
+                p->append_point = p->uf[gzi];
+            return CDB_OK;
+        }
+        return CDB_E_OUT_OF_BUDGET;
+    }
+    return CDB_E_OUT_OF_BUDGET;
+}
+
+/* Carves a contiguous run of npages from zone zi: the first reusable free run in
+ * the zone's slice large enough (split at the front), else the zone frontier,
+ * else (may_grow) grow the zone. The run never spans a zone boundary. Uniform
+ * files take the original global body. */
+static cdb_status alloc_phys_run_z(cdb_pager *p, unsigned zi, int may_grow, uint32_t npages,
+                                   uint64_t *base)
+{
+    size_t i, lo, hi;
+    uint64_t zend;
+
+    if (!p->zones.zoned) {
+        for (i = 0; i < p->free_len; i++) {
+            cdb_free_extent *x = &p->cfg.free_list[i];
+            if (reusable(p, x->freed_seq) && x->len >= npages) {
+                *base = x->start;
+                x->start += npages;
+                x->len -= npages;
+                if (x->len == 0) {
+                    memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
+                    p->free_len--;
+                }
+                return CDB_OK;
+            }
+        }
+        *base = p->append_point;
+        p->append_point += npages;
+        return CDB_OK;
+    }
+
+    if (zi >= p->zones.count)
+        return CDB_E_CORRUPT;
+    zone_free_view(p, zi, &lo, &hi);
+    for (i = lo; i < hi; i++) {
+        cdb_free_extent *x = &p->cfg.free_list[i];
+        if (reusable(p, x->freed_seq) && x->len >= npages) {
+            *base = x->start;
+            x->start += npages;
+            x->len -= npages;
+            if (x->len == 0) {
+                memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
+                p->free_len--;
+            }
+            return CDB_OK;
+        }
+    }
+    zend = p->zones.z[zi].first_phys + p->zones.z[zi].npages;
+    if (zend - p->uf[zi] >= npages) {
+        *base = p->uf[zi];
+        p->uf[zi] += npages;
+        if (p->uf[zi] > p->append_point)
+            p->append_point = p->uf[zi];
+        return CDB_OK;
+    }
+    if (may_grow) {
+        unsigned gzi;
+        cdb_status s = zone_grow(p, zi, npages, &gzi);
+        if (s != CDB_OK)
+            return s;
+        zend = p->zones.z[gzi].first_phys + p->zones.z[gzi].npages;
+        if (zend - p->uf[gzi] >= npages) {
+            *base = p->uf[gzi];
+            p->uf[gzi] += npages;
+            if (p->uf[gzi] > p->append_point)
+                p->append_point = p->uf[gzi];
+            return CDB_OK;
+        }
+        return CDB_E_OUT_OF_BUDGET;
+    }
+    return CDB_E_OUT_OF_BUDGET;
+}
+
+/* Physical page for a new data write: from the current allocation-target zone
+ * (p->alloc_zi, 0 for a uniform file), growing that zone if it is full. */
+static cdb_status alloc_phys(cdb_pager *p, uint64_t *phys)
+{
+    return alloc_phys_z(p, p->alloc_zi, 1, phys);
 }
 
 void cdb_pager_set_crypto(cdb_pager *p, unsigned aead_alg, const uint8_t *master_key,
@@ -565,29 +872,14 @@ static cdb_status write_extent_at(cdb_pager *p, uint8_t *buf, cdb_page_header *h
     return cdb_storage_program(&p->st, phys_offset(p, phys), buf, span);
 }
 
-/* Grants a run of npages physically-contiguous pages. Takes the first reusable
- * free run large enough, carving npages from its front (and dropping it when it
- * becomes empty), else grows the file contiguously from the append point. The
- * grown path cannot fail for space, so a contiguous run is always available;
- * only the caller's npages bound gates it. */
-static void alloc_phys_run(cdb_pager *p, uint32_t npages, uint64_t *base)
+/* Grants a run of npages physically-contiguous pages from the current
+ * allocation-target zone (p->alloc_zi), carving the first reusable free run in
+ * that zone large enough from its front, else the zone frontier, else growing
+ * that zone. For a uniform file this is the original global behaviour. The run is
+ * contained within one zone (never spanning a boundary). */
+static cdb_status alloc_phys_run(cdb_pager *p, uint32_t npages, uint64_t *base)
 {
-    size_t i;
-    for (i = 0; i < p->free_len; i++) {
-        cdb_free_extent *x = &p->cfg.free_list[i];
-        if (reusable(p, x->freed_seq) && x->len >= npages) {
-            *base = x->start;
-            x->start += npages;
-            x->len -= npages;
-            if (x->len == 0) {
-                memmove(x, x + 1, (p->free_len - i - 1) * sizeof *x);
-                p->free_len--;
-            }
-            return;
-        }
-    }
-    *base = p->append_point;
-    p->append_point += npages;
+    return alloc_phys_run_z(p, p->alloc_zi, 1, npages, base);
 }
 
 /* Seals buf and writes it at page phys of the overlay (spec 5.9.1). The
@@ -604,10 +896,14 @@ static cdb_status write_overlay(cdb_pager *p, uint8_t *buf, cdb_page_header *h, 
     return cdb_storage_program(&p->overlay, phys_offset(p, phys), buf, p->page_size);
 }
 
-/* Writes buf to a newly allocated physical page and reports where in *phys. */
+/* Writes buf to a newly allocated physical page and reports where in *phys. The
+ * allocation may fail closed in a zoned file (target zone exhausted and
+ * un-growable, or a grow/publish error); it never fails for a uniform file. */
 static cdb_status append_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, uint64_t *phys)
 {
-    *phys = alloc_phys(p);
+    cdb_status s = alloc_phys(p, phys);
+    if (s != CDB_OK)
+        return s;
     return write_page_at(p, buf, h, *phys);
 }
 
@@ -650,6 +946,12 @@ static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
     /* Physical page 0 means "no page", so there is nothing to free. */
     if (start == 0 || len == 0)
         return CDB_OK;
+    /* ADR-0008 C2: a freed range must belong to exactly one zone. A range that
+     * would cross a zone boundary is corruption (a forged/miscomputed extent) --
+     * fail closed rather than pollute a zone's free view. Inert for a uniform
+     * file (no boundaries). */
+    if (range_straddles_boundary(p, start, len))
+        return CDB_E_CORRUPT;
     /* Find the insertion point: the first extent starting at or after start. */
     while (i < p->free_len && list[i].start < start)
         i++;
@@ -657,11 +959,16 @@ static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
         || (i < p->free_len && start + len > list[i].start))
         return CDB_E_CORRUPT; /* freeing space that is already free */
     /* Extend the extent just before, if it ends exactly where this starts and
-     * was freed by the same commit; then try to absorb the one after too. */
-    if (i > 0 && list[i - 1].freed_seq == freed && list[i - 1].start + list[i - 1].len == start) {
+     * was freed by the same commit; then try to absorb the one after too. A merge
+     * never spans a zone boundary (ADR-0008 C2), so a per-zone free view stays a
+     * contiguous slice of the list; the at_zone_boundary guards are inert for a
+     * uniform file, so its coalescing is byte-for-byte as before (AC7/AC9). */
+    if (i > 0 && list[i - 1].freed_seq == freed && list[i - 1].start + list[i - 1].len == start
+        && !at_zone_boundary(p, start)) {
         list[i - 1].len += len;
         if (i < p->free_len && list[i].freed_seq == freed
-            && list[i - 1].start + list[i - 1].len == list[i].start) {
+            && list[i - 1].start + list[i - 1].len == list[i].start
+            && !at_zone_boundary(p, list[i].start)) {
             list[i - 1].len += list[i].len;
             memmove(&list[i], &list[i + 1], (p->free_len - i - 1) * sizeof *list);
             p->free_len--;
@@ -669,7 +976,8 @@ static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
         return CDB_OK;
     }
     /* Extend the extent just after backwards, under the same condition. */
-    if (i < p->free_len && list[i].freed_seq == freed && start + len == list[i].start) {
+    if (i < p->free_len && list[i].freed_seq == freed && start + len == list[i].start
+        && !at_zone_boundary(p, list[i].start)) {
         list[i].start = start;
         list[i].len += len;
         return CDB_OK;
@@ -696,8 +1004,12 @@ static void free_normalize(cdb_pager *p)
         cdb_free_extent x = list[i];
         if (reusable(p, x.freed_seq))
             x.freed_seq = 0;
+        /* Coalesce touching extents that share a sequence, but never across a
+         * zone boundary (ADR-0008 C2), so a free extent stays within one zone.
+         * The guard is inert for a uniform file (AC9). */
         if (out > 0 && list[out - 1].freed_seq == x.freed_seq
-            && list[out - 1].start + list[out - 1].len == x.start)
+            && list[out - 1].start + list[out - 1].len == x.start
+            && !at_zone_boundary(p, x.start))
             list[out - 1].len += x.len;
         else
             list[out++] = x;
@@ -792,9 +1104,14 @@ static cdb_status write_free_chains(cdb_pager *p)
         return CDB_E_BUFFER_TOO_SMALL; /* compact to shorten the list */
     /* Reserve every chain page up front (n for the primary, n for the
      * mirror). These allocations may consume extents, which is why the
-     * extents are only written out afterwards. */
-    for (i = 0; i < 2 * n; i++)
-        p->chain_pages[i] = alloc_phys(p);
+     * extents are only written out afterwards. Free-space metadata lives in
+     * zone 0 and must never open a new zone (no commit re-entrancy): a zoned
+     * file with zone 0 exhausted fails closed exactly as a full list did. */
+    for (i = 0; i < 2 * n; i++) {
+        cdb_status s = alloc_phys_z(p, 0, 0, &p->chain_pages[i]);
+        if (s != CDB_OK)
+            return s;
+    }
     p->free_root = 0;
     p->free_mirror = 0;
     /* Write the same list twice: copy 0 is the primary chain, copy 1 the
@@ -1186,6 +1503,37 @@ static cdb_status load_zone_table(cdb_pager *p)
     return CDB_OK;
 }
 
+/* Recovers the per-zone used frontiers uf[] from append_point and the zone table
+ * (ADR-0008 C2), so no per-zone frontier need be persisted (no on-disk format
+ * change). By the contiguity rule, for each zone: wholly above append_point ->
+ * empty (uf = first_phys); containing it -> at the frontier (uf = append_point);
+ * wholly below -> full and reuse-only (uf = first_phys + npages). Also resets the
+ * allocation target to the default-size zone. A uniform file keeps uf[] zeroed
+ * and never consults it.
+ *
+ * DEFER-NOTE (C2-3): a non-frontier zone's reserved-but-unused headroom becomes
+ * reuse-only across a reopen (it reads as full). A persisted per-zone frontier
+ * would recover it exactly, but that is a format change deferred to C3+. */
+static void zone_frontiers_recover(cdb_pager *p)
+{
+    unsigned i;
+    for (i = 0; i < CDB_PAGER_ZONE_MAX; i++)
+        p->uf[i] = 0;
+    p->alloc_zi = 0;
+    if (!p->zones.zoned)
+        return;
+    for (i = 0; i < p->zones.count; i++) {
+        uint64_t first = p->zones.z[i].first_phys;
+        uint64_t end = first + p->zones.z[i].npages;
+        if (p->append_point <= first)
+            p->uf[i] = first;
+        else if (p->append_point >= end)
+            p->uf[i] = end;
+        else
+            p->uf[i] = p->append_point;
+    }
+}
+
 /* Derives the pager's geometry from the committed header record (already in
  * p->hs) and carves the caller's arena into node images and scratch pages.
  * Errors: CDB_E_UNSUPPORTED for settings this build cannot handle yet
@@ -1448,6 +1796,10 @@ cdb_status cdb_pager_open(cdb_pager *p, const cdb_storage *st, const cdb_pager_c
     r = &p->hs.record;
     p->read_only = p->hs.read_only;
     p->append_point = r->append_point < p->data_start ? p->data_start : r->append_point;
+    /* Per-zone used frontiers for zone-aware allocation (ADR-0008 C2), derived
+     * from append_point and the (already loaded) zone table. A uniform file
+     * leaves uf[] zeroed and unused. */
+    zone_frontiers_recover(p);
     /* Resume numbering at the reservation mark: anything below it may have
      * been used before a crash (spec 12.1). */
     p->next_seq = r->page_seq_hwm;
@@ -1649,7 +2001,7 @@ static cdb_status pager_write(cdb_pager *p, uint64_t lid, const cdb_page_header 
     if (e.state == CDB_ANCHOR_LIVE && (s = free_push(p, e.phys, 1)) != CDB_OK)
         return s;
     e.phys = phys;
-    e.size_log2 = (uint8_t)p->hs.record.default_page_log2;
+    e.size_log2 = zone_log2_at(p, phys); /* the target zone's size class (C2) */
     e.state = CDB_ANCHOR_LIVE;
     e.extent_len = 0;
     return entry_set(p, leaf, slot, &e);
@@ -1887,9 +2239,10 @@ cdb_status cdb_pager_alloc_extent(cdb_pager *p, uint32_t npages, uint64_t *base_
     if ((s = load_ancestors(p, leaf)) != CDB_OK)
         return s;
 
-    alloc_phys_run(p, npages, &base);
+    if ((s = alloc_phys_run(p, npages, &base)) != CDB_OK)
+        return s;
     e.phys = base;
-    e.size_log2 = (uint8_t)p->hs.record.default_page_log2;
+    e.size_log2 = zone_log2_at(p, base); /* the target zone's size class (C2) */
     e.state = CDB_ANCHOR_LIVE;
     e.extent_len = (uint16_t)npages;
     if ((s = entry_set(p, leaf, slot, &e)) != CDB_OK)
@@ -2138,7 +2491,13 @@ cdb_status cdb_pager_commit(cdb_pager *p)
         for (i = 0; i < p->node_count; i++) {
             cdb_pager_node *n = &p->cfg.nodes[i];
             if (n->in_use && n->dirty && n->level == level) {
-                uint64_t np = alloc_phys(p), nm = alloc_phys(p);
+                uint64_t np, nm;
+                /* Anchor-map metadata lives in zone 0 and must never open a
+                 * zone (no commit re-entrancy); zone 0 exhaustion fails closed. */
+                if ((s = alloc_phys_z(p, 0, 0, &np)) != CDB_OK)
+                    return s;
+                if ((s = alloc_phys_z(p, 0, 0, &nm)) != CDB_OK)
+                    return s;
                 if ((s = flush_node(p, n, np, nm)) != CDB_OK)
                     return s;
             }
@@ -2148,8 +2507,10 @@ cdb_status cdb_pager_commit(cdb_pager *p)
      * free-space chains, write the root (which records the chain roots),
      * then a barrier so all of it is durable before any header points to
      * it. */
-    root_p = alloc_phys(p);
-    root_m = alloc_phys(p);
+    if ((s = alloc_phys_z(p, 0, 0, &root_p)) != CDB_OK)
+        return s;
+    if ((s = alloc_phys_z(p, 0, 0, &root_m)) != CDB_OK)
+        return s;
     free_normalize(p);
     if ((s = write_free_chains(p)) != CDB_OK)
         return s;
@@ -2475,9 +2836,11 @@ cdb_status cdb_pager_wsring_publish(cdb_pager *p, const uint8_t *region, size_t 
     if (cdb_header_region_find(&p->hs.record, CDB_REGION_FEATURE_WRITESET_RING, &a))
         old_phys = a.anchor;
 
-    /* Copy-on-write: a fresh page, so a committer reading the old anchor from a
-     * still-pinned snapshot keeps seeing intact bytes. */
-    new_phys = alloc_phys(p);
+    /* Copy-on-write: a fresh page in zone 0 (resolvable by the uniform rule), so
+     * a committer reading the old anchor from a still-pinned snapshot keeps
+     * seeing intact bytes. Metadata zone, no grow. */
+    if ((s = alloc_phys_z(p, 0, 0, &new_phys)) != CDB_OK)
+        return s;
     if (p->guard != NULL && (s = p->guard(p->guard_ctx)) != CDB_OK)
         return s;
     if ((s = cdb_storage_program(&p->st, phys_offset(p, new_phys), region, len)) != CDB_OK)
@@ -2574,9 +2937,12 @@ cdb_status cdb_pager_zones_publish(cdb_pager *p, const uint8_t *region, size_t l
     if (cdb_header_region_find(&p->hs.record, CDB_REGION_FEATURE_PAGE_ZONES, &a))
         old_phys = a.anchor;
 
-    /* Copy-on-write: a fresh page in zone 0, so a committer reading the old
-     * anchor from a still-pinned snapshot keeps seeing intact bytes. */
-    new_phys = alloc_phys(p);
+    /* Copy-on-write: a fresh page in zone 0 (resolvable by the uniform rule
+     * before the table is parsed), so a committer reading the old anchor from a
+     * still-pinned snapshot keeps seeing intact bytes. Zone 0, no grow: a grow's
+     * own republish allocates here without re-entering a grow. */
+    if ((s = alloc_phys_z(p, 0, 0, &new_phys)) != CDB_OK)
+        return s;
     if (p->guard != NULL && (s = p->guard(p->guard_ctx)) != CDB_OK)
         return s;
     if ((s = cdb_storage_program(&p->st, phys_offset(p, new_phys), region, len)) != CDB_OK)
@@ -2641,5 +3007,58 @@ cdb_status cdb_pager_zone_establish_2(cdb_pager *p, uint8_t z1_page_log2, uint64
         return s;
     /* Make this handle resolve through the just-published table (a reopen would
      * reach the same snapshot through setup's load_zone_table). */
-    return load_zone_table(p);
+    if ((s = load_zone_table(p)) != CDB_OK)
+        return s;
+    /* Recover the per-zone frontiers so this handle allocates zone-aware without
+     * a reopen (ADR-0008 C2): zone 0 holds the committed frontier, higher zones
+     * start empty. */
+    zone_frontiers_recover(p);
+    return CDB_OK;
+}
+
+/* -------------------------------------------------- zone-aware allocation target (ADR-0008 C2) */
+
+cdb_status cdb_pager_alloc_target(cdb_pager *p, unsigned zone_index)
+{
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    /* Zone 0 (the default-size zone) is always a valid target, uniform or zoned;
+     * any other index is valid only for a zoned file within its zone count. */
+    if (zone_index != 0) {
+        if (!p->zones.zoned || zone_index >= p->zones.count)
+            return CDB_E_INVALID_ARG;
+    }
+    p->alloc_zi = zone_index;
+    return CDB_OK;
+}
+
+cdb_status cdb_pager_zone_free_pages(const cdb_pager *p, unsigned zone_index, uint64_t *pages,
+                                     uint64_t *extents)
+{
+    uint64_t pg = 0, ex = 0;
+    size_t i, lo, hi;
+
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    if (p->zones.zoned) {
+        if (zone_index >= p->zones.count)
+            return CDB_E_INVALID_ARG;
+    } else if (zone_index != 0) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (!p->zones.zoned) {
+        lo = 0;
+        hi = p->free_len;
+    } else {
+        zone_free_view(p, zone_index, &lo, &hi);
+    }
+    for (i = lo; i < hi; i++) {
+        pg += p->cfg.free_list[i].len;
+        ex++;
+    }
+    if (pages != NULL)
+        *pages = pg;
+    if (extents != NULL)
+        *extents = ex;
+    return CDB_OK;
 }
