@@ -203,6 +203,11 @@ static cdb_status pool_get(cdb_db *db, uint64_t store, struct cdb_doc_pool **out
     free_slot = (struct cdb_doc_pool *)v;
     free_slot->slot.store_id = store;
     free_slot->next_entry = info.next_entry_id ? info.next_entry_id : 1;
+    /* ADR-0008 C3: cache the store's declared page-size class so each doc-page
+     * allocation targets the matching page-size zone (share-zone-by-size). A store
+     * created the default way records the file default here, selecting zone 0. */
+    free_slot->page_log2 =
+        info.page_log2 ? info.page_log2 : (uint32_t)db->pager.hs.record.default_page_log2;
     free_slot->schema_version = info.schema_version;
     /* A table is a pool too (spec 9.7); its settings say how many
      * revisions each row keeps. */
@@ -738,12 +743,23 @@ static cdb_status write_revision(cdb_db *db, struct cdb_doc_pool *pool, const en
         return cdb_nib_put(db, pool->slot.store_id, CDB_NIB_KIND_REVISION, k,
                            k_rev(k, e->entry, e->rev), pl, len, lid);
     }
-    if ((s = cdb_pager_alloc(&db->pager, lid)) != CDB_OK)
+    /* ADR-0008 C3: allocate this revision page from the store's page-size zone
+     * (share-zone-by-size). The zone was created and co-committed at store-create,
+     * so here it is only selected (no publish/commit); a never-flipped default
+     * store targets zone 0. Only the data page uses the zone -- the target is
+     * restored to zone 0 afterwards so the anchor-map nodes and the pool's index
+     * pages (written on the surrounding commit path) stay default-size. Fail
+     * closed: an unselectable size aborts the write before any page is allocated. */
+    if ((s = cdb_pager_target_page_size(&db->pager, (uint8_t)pool->page_log2)) != CDB_OK)
         return s;
-    memset(&t, 0, sizeof t);
-    t.type = CDB_PAGE_TYPE_DOCUMENT;
-    t.store_id = pool->slot.store_id;
-    return cdb_pager_write(&db->pager, *lid, &t, pl, len);
+    if ((s = cdb_pager_alloc(&db->pager, lid)) == CDB_OK) {
+        memset(&t, 0, sizeof t);
+        t.type = CDB_PAGE_TYPE_DOCUMENT;
+        t.store_id = pool->slot.store_id;
+        s = cdb_pager_write(&db->pager, *lid, &t, pl, len);
+    }
+    (void)cdb_pager_alloc_target(&db->pager, 0); /* restore the default-size zone */
+    return s;
 }
 
 /* -------------------------------------------------------- patches */

@@ -314,6 +314,7 @@ struct cdb_doc_pool {
     cdb_index revs;
     int have_indexes;
     uint64_t next_entry;
+    uint32_t page_log2;      /* the store's page-size class (ADR-0008 C3); default = file default */
     uint32_t schema_version; /* current; 0 = no schema */
     int fts_on;              /* the pool has a full-text index */
     cdb_fts_config fts;
@@ -761,6 +762,17 @@ cdb_status cdb_db_now(cdb_db *db, int64_t *ns, int *have);
  * immediately. Need catalog_work and catalog_page in the configuration. */
 cdb_status cdb_db_create_store(cdb_db *db, const char *name, size_t len, uint32_t model,
                                uint64_t *id);
+/* As cdb_db_create_store, but the store declares a PAGE SIZE (ADR-0008 C3,
+ * share-zone-by-size): page_log2 is recorded for the store and, when it differs
+ * from the file default, the store's data pages are drawn from the matching
+ * page-size zone (created and co-committed with the store if absent). The default
+ * size behaves exactly as cdb_db_create_store (zone 0; an all-default file stays
+ * uniform and byte-for-byte unchanged). FAIL-CLOSED: a page_log2 outside the
+ * 9..16 page-size class bounds is rejected (CDB_E_INVALID_ARG) with nothing
+ * created. The page-size wiring is active for the document model this slice; other
+ * models record the size but keep default-zone allocation for now. */
+cdb_status cdb_db_create_store_paged(cdb_db *db, const char *name, size_t len, uint32_t model,
+                                     uint32_t page_log2, uint64_t *id);
 cdb_status cdb_db_find_store(cdb_db *db, const char *name, size_t len, uint64_t *id, int *found);
 cdb_status cdb_db_drop_store(cdb_db *db, uint64_t id);
 cdb_status cdb_db_add_schema(cdb_db *db, uint64_t store_id, const void *schema, size_t len,

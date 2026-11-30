@@ -3708,6 +3708,30 @@ static cdb_status db_create_store_in(cdb_db *db, const char *name, size_t len, u
     return finish_archive_op(db, cdb_catalog_create_store(&db->catalog, name, len, model, id));
 }
 
+static cdb_status db_create_store_paged_in(cdb_db *db, const char *name, size_t len, uint32_t model,
+                                           uint32_t page_log2, uint64_t *id)
+{
+    cdb_status s = catalog_ready(db);
+    if (s != CDB_OK)
+        return s;
+    /* The catalog validates page_log2 fail-closed and, for a non-default size,
+     * creates + co-commits the matching page-size zone with the store record; a
+     * failure path leaves the uncommitted zone, which finish_archive_op rebases
+     * away (atomic -- no store, no zone). */
+    return finish_archive_op(
+        db, cdb_catalog_create_store_paged(&db->catalog, name, len, model, page_log2, id));
+}
+
+cdb_status cdb_db_create_store_paged(cdb_db *db, const char *name, size_t len, uint32_t model,
+                                     uint32_t page_log2, uint64_t *id)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_create_store_paged_in(db, name, len, model, page_log2, id);
+    cdb_db_unlock(db);
+    return r;
+}
+
 /* A read: no reconcile and no rotation needed, but rebases if the archive
  * has moved. */
 static cdb_status db_find_store_in(cdb_db *db, const char *name, size_t len, uint64_t *id,

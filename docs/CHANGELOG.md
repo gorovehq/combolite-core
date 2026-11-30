@@ -13,6 +13,34 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Per-store page sizes — a store selects a page-size zone at create (#65/#67;
+  ADR-0008 slice C3 of 3, completing the zoned-file epic).** C1 landed zoned
+  *resolution* and C2 the zone-aware *allocator*; both let a test target a zone
+  directly. C3 closes the loop: **a store declares a page size at create**
+  (`cdb_db_create_store_paged` / `cdb_catalog_create_store_paged`, recorded in the
+  store's catalog `page_log2` — which create had previously hard-coded to the file
+  default), and that store's page allocations are drawn **automatically** from the
+  matching page-size zone. Zone selection is **share-by-size**: at most one zone
+  per size class, shared by every store of that size (`cdb_pager_target_page_size`
+  finds it, or creates it via the C2 zone-create path). The first non-default-size
+  store **flips a uniform file to zoned** (zone 0 = the existing default region +
+  the new size's zone, `CDB_FEATURE_PAGE_ZONES` set) — a one-way, terminal
+  `UNIFORM → ZONED` transition, well-formedness-checked fail-closed. A file whose
+  stores are all the default size stays `page_mode 0` (uniform), byte-for-byte
+  unchanged. The document model is wired end-to-end (a doc store's revision pages
+  land in its size's zone; the target is restored to zone 0 so anchor-map and pool
+  index pages stay default-sized); other models keep the default this slice (the
+  C3 remainder). Fail-closed: an out-of-range page size is rejected
+  (`CDB_E_INVALID_ARG`), no store/zone created; selection/creation is a baton-held
+  metadata op (`CDB_E_STATE` on a read-only/private pager); C1 resolution stays
+  lock-free and C2 per-zone allocation independence holds. Proof:
+  `tests/test_store_page_size_C3.c` (12 cases) — create records the size; a paged
+  store's doc page lands in and resolves through its size's zone and round-trips
+  across a reopen (red→green: forcing selection to zone 0 drops 7/12); two
+  same-size stores share one zone; default-size file stays uniform; invalid size
+  fail-closed; crash-consistent first-zone creation (faultenv-swept). This
+  completes ADR-0008 (C1 resolution + C2 allocator + C3 per-store API).
+
 - **Zone-aware, independence-preserving page allocation (#65/#67; ADR-0008 slice
   C2 of 3).** C1 landed zoned byte *resolution*; allocation was still global. A
   data page (or extent) is now drawn from **one page-size zone's own free space
