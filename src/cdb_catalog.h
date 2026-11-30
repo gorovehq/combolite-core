@@ -100,6 +100,18 @@ cdb_status cdb_catalog_create_store(cdb_catalog *cat, const char *name, size_t l
 cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_t len,
                                        uint32_t model, const void *vector, size_t vector_len,
                                        uint64_t *id);
+/* As create_store, but the store declares a PAGE SIZE (ADR-0008 C3): page_log2 is
+ * recorded in the store's cdb_store_info.page_log2, and when it differs from the
+ * file default the matching page-size zone is created (share-zone-by-size, at most
+ * one zone per class) and CO-COMMITTED with the store record in this one commit --
+ * reusing the pager's C2 publish-after-sync zone machinery
+ * (cdb_pager_target_page_size). A crash before that commit leaves neither the store
+ * nor the zone (atomic). FAIL-CLOSED: a page_log2 outside the 9..16 page-size class
+ * bounds is rejected (CDB_E_INVALID_ARG) with no store and no zone created; the
+ * default size behaves exactly as cdb_catalog_create_store (zone 0, uniform file
+ * unchanged). Document and relational models only. */
+cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, size_t len,
+                                          uint32_t model, uint32_t page_log2, uint64_t *id);
 /* The ID the next created store will get, for pages written before it. */
 uint64_t cdb_catalog_next_store_id(const cdb_catalog *cat);
 /* Replaces a vector collection's settings and commits immediately. */

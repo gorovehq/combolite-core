@@ -555,17 +555,27 @@ cdb_status cdb_catalog_create_store(cdb_catalog *cat, const char *name, size_t l
     return cdb_catalog_create_store_ex(cat, name, len, model, NULL, 0, id);
 }
 
-/* Steps: validate; create the catalog trees if this is the first change;
- * refuse a duplicate name; write the new record to two fresh pages; add the
- * 01 (ID -> record) and 02 (name -> ID) keys; commit with the counter
- * raised by one. */
-cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_t len,
-                                       uint32_t model, const void *vector, size_t vector_len,
-                                       uint64_t *id)
+/* Shared body of every store-create entry point. page_log2 is the recorded page
+ * size: when it differs from the file default (a C3 paged create) the matching
+ * page-size zone is created and co-committed with this record through the pager's
+ * C2 publish-after-sync machinery; the target is then reset to zone 0 so the
+ * catalog's own record and index pages stay default-size. The caller validates
+ * page_log2 before calling (a non-default size reaching here is already within
+ * the page-size class bounds).
+ *
+ * Steps: validate; create the catalog trees if this is the first change; refuse a
+ * duplicate name; ensure the size zone (non-default page size); write the new
+ * record to two fresh pages; add the 01 (ID -> record) and 02 (name -> ID) keys;
+ * commit with the counter raised by one -- one commit, so the zone (if any) and
+ * the store record are durable together or not at all. */
+static cdb_status create_store_impl(cdb_catalog *cat, const char *name, size_t len, uint32_t model,
+                                    const void *vector, size_t vector_len, uint32_t page_log2,
+                                    uint64_t *id)
 {
     cdb_store_info info;
     uint8_t ref[REF_SIZE], idv[8];
     uint64_t existing, next;
+    uint8_t def = cat->pager->hs.record.default_page_log2;
     int found;
     key k;
     cdb_status s;
@@ -585,13 +595,26 @@ cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_
     if (found)
         return CDB_E_EXISTS;
 
+    /* A non-default page size creates/selects its size zone before the record is
+     * written, so the zone's published table and the store record become durable
+     * in this call's single commit (C3 co-commit). Fail-closed: a zone-create
+     * failure aborts before any record is written and nothing commits. The target
+     * is restored to zone 0 so the catalog's own record/index pages stay in the
+     * default-size zone; only the store's data pages (doc model) use the zone. */
+    if (page_log2 != def) {
+        if ((s = cdb_pager_target_page_size(cat->pager, (uint8_t)page_log2)) != CDB_OK)
+            return s;
+        if ((s = cdb_pager_alloc_target(cat->pager, 0)) != CDB_OK)
+            return s;
+    }
+
     next = cdb_catalog_next_store_id(cat);
     memset(&info, 0, sizeof info);
     info.id = next;
     memcpy(info.name, name, len);
     info.name_len = len;
     info.model = model;
-    info.page_log2 = cat->pager->hs.record.default_page_log2;
+    info.page_log2 = page_log2;
     info.next_field_id = 1;
     /* The archive commit sequence that finish() below will produce. */
     info.created_commit = cat->pager->hs.record.committed_seq + 1;
@@ -611,6 +634,30 @@ cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_
         return s;
     *id = info.id;
     return CDB_OK;
+}
+
+cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_t len,
+                                       uint32_t model, const void *vector, size_t vector_len,
+                                       uint64_t *id)
+{
+    /* The default page size: behaviour is byte-for-byte as before C3. */
+    return create_store_impl(cat, name, len, model, vector, vector_len,
+                             cat->pager->hs.record.default_page_log2, id);
+}
+
+cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, size_t len,
+                                          uint32_t model, uint32_t page_log2, uint64_t *id)
+{
+    /* Fail-closed page-size validation (complete mediation, every create): the
+     * requested size must be a supported page-size class (512 B .. 64 KiB). This
+     * build pins the header's min/max page_log2 to the default (a widened on-disk
+     * range would make the file unopenable here), so the effective per-store range
+     * is the zone page-size class bounds [9, 16]; a non-default size lives in the
+     * zone table, not the header. An out-of-range size is rejected before any
+     * mutation -- no store, no zone. */
+    if (page_log2 < CDB_PAGER_ZONE_PAGE_LOG2_MIN || page_log2 > CDB_PAGER_ZONE_PAGE_LOG2_MAX)
+        return CDB_E_INVALID_ARG;
+    return create_store_impl(cat, name, len, model, NULL, 0, page_log2, id);
 }
 
 cdb_status cdb_catalog_get_store(cdb_catalog *cat, uint64_t id, cdb_store_info *info)

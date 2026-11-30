@@ -64,14 +64,37 @@ typedef struct cdb_zone {
     uint8_t page_log2;
 } cdb_zone;
 
+/* The file's page-layout mode is a two-state finite state machine, not an
+ * ad-hoc flag: a file is born UNIFORM and may transition ONCE to ZONED, which is
+ * terminal (there is no zoned->uniform edge -- a zoned table is never collapsed).
+ * Making the mode a named enum rather than a bare int keeps the state explicit
+ * and the well-formedness invariant below checkable (ADR-0008; rule_0145).
+ *
+ *     CDB_LAYOUT_UNIFORM --[first non-default-size store: zone_flip_to_class]--> CDB_LAYOUT_ZONED
+ *     CDB_LAYOUT_ZONED   --[new size class: zone_open_class / C2 zone_grow]----> CDB_LAYOUT_ZONED
+ *
+ * The numeric values are fixed (0 uniform / 1 zoned) so a zeroed snapshot is
+ * UNIFORM and the lock-free resolve fast path still branches on a falsy mode. */
+typedef enum cdb_page_layout {
+    CDB_LAYOUT_UNIFORM = 0, /* page_mode==0: O(1) fast path phys * page_size, no table */
+    CDB_LAYOUT_ZONED = 1    /* page_mode==1: resolve through the zone table */
+} cdb_page_layout;
+
 /* The published, immutable zone-table snapshot a pager resolves against. Built
  * once at open (and rebuilt only on a rare publish); readers resolve lock-free
- * against it with no per-resolve lock. For page_mode==0 (uniform), zoned is 0
- * and resolution takes the O(1) fast path phys * page_size (unchanged). */
+ * against it with no per-resolve lock. For CDB_LAYOUT_UNIFORM, zoned is
+ * CDB_LAYOUT_UNIFORM (0) and resolution takes the O(1) fast path (unchanged).
+ *
+ * Well-formedness INVARIANT (enforced by zone_snapshot_wf, fail-closed at every
+ * transition so an illegal state is never published): UNIFORM => count <= 1 (0,
+ * or the single degenerate zone-0 placeholder installed at open); ZONED =>
+ * 2 <= count <= CDB_PAGER_ZONE_MAX. The two fields can never disagree -- a
+ * "zoned" snapshot with fewer than two zones, or a "uniform" one carrying a real
+ * multi-zone table, is rejected rather than resolved against. */
 typedef struct cdb_zone_snapshot {
     cdb_zone z[CDB_PAGER_ZONE_MAX];
     unsigned count;
-    int zoned; /* 0 = uniform fast path; 1 = resolve through the table */
+    cdb_page_layout zoned; /* the page-layout FSM state (see cdb_page_layout) */
 } cdb_zone_snapshot;
 
 /* One anchor-map leaf entry, decoded: where logical page lid lives now
@@ -516,8 +539,8 @@ cdb_status cdb_pager_zone_table_decode(const uint8_t *in, size_t len, cdb_byte_o
  * returns a page/run to its own zone and coalesces only within it. There is no
  * new lock and no shared hot free structure: this is the single-writer-baton
  * model, not lock-free multi-thread allocation (C1 resolution stays lock-free).
- * C3 (the per-store page-size create API that selects a zone from a store's page
- * size) is deferred; today the target zone is set directly below. */
+ * C3 (cdb_pager_target_page_size below) selects a zone from a store's page size
+ * on top of this; the raw target can also still be set directly by index. */
 
 /* Sets the allocation target zone (the page-size class the next data page/extent
  * is carved from). zone_index 0 is always valid (the default-size zone); any
@@ -525,6 +548,24 @@ cdb_status cdb_pager_zone_table_decode(const uint8_t *in, size_t len, cdb_byte_o
  * FAIL-CLOSED: an out-of-range index is rejected (CDB_E_INVALID_ARG) and the
  * target is left unchanged. */
 cdb_status cdb_pager_alloc_target(cdb_pager *p, unsigned zone_index);
+
+/* Selects the allocation target BY PAGE-SIZE CLASS (ADR-0008 Slice C3): sets
+ * p->alloc_zi to the zone whose page_log2 == page_log2, sharing one zone per size
+ * class (there is at most one zone of each class). The default size on a uniform
+ * (page_mode==0) file targets zone 0 and needs no zone table. Any other size
+ * finds the matching zone, or -- if absent -- CREATES it through the C2
+ * publish-after-sync core (cdb_pager_zones_publish): a new same-class zone
+ * appended to an already-zoned table, or the uniform->zoned flip that establishes
+ * a two-zone table (zone 0 = the existing default region, zone 1 = the new size)
+ * and advertises CDB_FEATURE_PAGE_ZONES. The create publishes and marks the pager
+ * dirty but does NOT commit -- the caller's next commit makes the table, the
+ * page_mode/feature-bit flip and the caller's own record durable together
+ * (co-commit; a crash before that commit leaves the old table and no zone).
+ * FAIL-CLOSED: a page_log2 outside the 9..16 page-size class bounds is rejected
+ * (CDB_E_INVALID_ARG); a read-only/private handle is rejected (CDB_E_STATE); an
+ * over-budget table/span is rejected (CDB_E_OUT_OF_BUDGET), with p->zones rolled
+ * back and the target left unchanged. */
+cdb_status cdb_pager_target_page_size(cdb_pager *p, uint8_t page_log2);
 
 /* Reports a zone's free-space accounting as an independence oracle: *pages is the
  * total free pages and *extents the number of free-list entries that belong to

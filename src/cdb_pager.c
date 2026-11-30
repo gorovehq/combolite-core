@@ -256,7 +256,7 @@ static cdb_status zone_table_decode(const uint8_t *in, size_t len, cdb_byte_orde
         || out->z[0].page_log2 != default_page_log2)
         return CDB_E_CORRUPT;
     out->count = count;
-    out->zoned = 1;
+    out->zoned = CDB_LAYOUT_ZONED;
     return CDB_OK;
 }
 
@@ -937,9 +937,17 @@ static cdb_status read_page(cdb_pager *p, uint64_t phys, uint8_t *buf, uint16_t 
  * is the commit that makes the page unreferenced. Errors: CDB_E_CORRUPT if
  * the range overlaps space already on the list (a double free), and
  * CDB_E_BUFFER_TOO_SMALL if the caller's free_list array is full. */
-static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
+/* Inserts a reusable physical run [start, start+len) onto the sorted free list
+ * with an explicit freed sequence (spec 14.7.4). freed is the commit that freed
+ * the run (so reuse waits until that commit is safe); a freed of 0 means "reusable
+ * now" -- used by the ADR-0008 C3 flip to donate a new zone 0's reserved-but-unused
+ * headroom (pages never written, so immediately reusable) to the free list, so the
+ * default-size metadata/commit path keeps finding zone-0 pages after the global
+ * append frontier has moved into a higher zone (the C2 "reuse-only headroom" the
+ * frontier-recovery note defers). The zone-boundary, overlap and coalescing rules
+ * are identical to free_push. */
+static cdb_status free_push_at(cdb_pager *p, uint64_t start, uint64_t len, uint64_t freed)
 {
-    uint64_t freed = p->hs.record.committed_seq + 1;
     cdb_free_extent *list = p->cfg.free_list;
     size_t i = 0;
 
@@ -991,6 +999,12 @@ static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
     list[i].freed_seq = freed;
     p->free_len++;
     return CDB_OK;
+}
+
+/* Frees [start, start+len), reusable once the commit that freed it is safe. */
+static cdb_status free_push(cdb_pager *p, uint64_t start, uint64_t len)
+{
+    return free_push_at(p, start, len, p->hs.record.committed_seq + 1);
 }
 
 /* Extents that are reusable now are reusable for good: mark them 0
@@ -1617,10 +1631,10 @@ static cdb_status setup(cdb_pager *p, const cdb_storage *st, const cdb_pager_con
      * regression). A page_mode==1 file replaces this snapshot with the verified
      * zone table below, once the scratch page the region read uses is carved. */
     memset(&p->zones, 0, sizeof p->zones);
-    p->zones.zoned = 0;
+    p->zones.zoned = CDB_LAYOUT_UNIFORM;
     p->zones.count = 1;
     p->zones.z[0].first_phys = 0;
-    p->zones.z[0].npages = 0; /* unused while zoned == 0 */
+    p->zones.z[0].npages = 0; /* unused while uniform */
     p->zones.z[0].base_byte = 0;
     p->zones.z[0].page_log2 = r->default_page_log2;
 
@@ -3030,6 +3044,214 @@ cdb_status cdb_pager_alloc_target(cdb_pager *p, unsigned zone_index)
     }
     p->alloc_zi = zone_index;
     return CDB_OK;
+}
+
+/* -------------------------------------------- zone selection by page size (ADR-0008 C3) */
+
+/* Well-formedness guard for the page-layout FSM (see cdb_page_layout): the mode
+ * and the zone count must agree. UNIFORM carries no zones; ZONED carries between
+ * two and CDB_PAGER_ZONE_MAX. Every transition validates the candidate snapshot
+ * through this BEFORE publishing, so an illegal combination (a "zoned" table with
+ * one zone, or a "uniform" one that still holds zones) is rejected fail-closed
+ * rather than becoming resolvable state. Returns 1 if well-formed, 0 otherwise. */
+static int zone_snapshot_wf(const cdb_zone_snapshot *s)
+{
+    if (s->zoned == CDB_LAYOUT_UNIFORM)
+        return s->count <= 1u; /* 0, or the degenerate zone-0 placeholder at open */
+    if (s->zoned == CDB_LAYOUT_ZONED)
+        return s->count >= 2u && s->count <= CDB_PAGER_ZONE_MAX;
+    return 0; /* no other state exists in the FSM */
+}
+
+/* Zone 0 headroom reserved when a uniform file flips to zoned (C3): zone 0 must
+ * hold everything already written, the flip's own region page, the co-committed
+ * record pages, and leave room for further default-size writes before it would
+ * need an open-new grow. A fixed, bounded reservation (pages are not materialised
+ * until written, so this costs no storage) keeps the one-zone-per-default-class
+ * share invariant stable for ordinary workloads. */
+#define CDB_PAGER_ZONE_FLIP_Z0_HEADROOM 256u
+/* Initial size of a freshly created non-default zone. It is always the last zone,
+ * so it frontier-extends in place (one zone per class, never open-new) as it
+ * fills; a modest initial span avoids an immediate grow on first write. */
+#define CDB_PAGER_ZONE_NEW_NPAGES 64u
+
+/* Flips an open, committed uniform file to a two-zone page_mode==1 file whose new
+ * zone 1 carries page-size class page_log2 (!= the default). Mirrors
+ * cdb_pager_zone_establish_2 but WITHOUT its self-commit: it only publishes the
+ * table through the C2 publish-after-sync core and advertises the gate, so the
+ * CALLER's next commit makes the table, the page_mode/feature flip and the
+ * caller's own record durable together (C3 co-commit; a crash before that commit
+ * recovers the old uniform table -> no zone, no store). On success p->alloc_zi
+ * targets the new zone. FAIL-CLOSED: a span/frontier overflow (CWE-190) or a
+ * publish error rolls p->zones back and returns the status. */
+static cdb_status zone_flip_to_class(cdb_pager *p, uint8_t page_log2)
+{
+    cdb_zone_snapshot save = p->zones;
+    cdb_zone_snapshot ns;
+    uint8_t def = (uint8_t)p->hs.record.default_page_log2;
+    uint64_t z0_np, z0_span, z1_end;
+    uint8_t img[256]; /* >= zone_table_len(CDB_PAGER_ZONE_MAX) */
+    size_t len;
+    cdb_status s;
+
+    z0_np = p->append_point + CDB_PAGER_ZONE_FLIP_Z0_HEADROOM;
+    if (z0_np <= p->append_point)
+        return CDB_E_OUT_OF_BUDGET; /* page-count wrap */
+    if (!zone_mul_ok(z0_np, def, 0, &z0_span))
+        return CDB_E_OUT_OF_BUDGET;
+    if (!zone_mul_ok(CDB_PAGER_ZONE_NEW_NPAGES, page_log2, z0_span, &z1_end))
+        return CDB_E_OUT_OF_BUDGET;
+
+    memset(&ns, 0, sizeof ns);
+    ns.zoned = CDB_LAYOUT_ZONED;
+    ns.count = 2u;
+    ns.z[0].first_phys = 0;
+    ns.z[0].npages = z0_np;
+    ns.z[0].base_byte = 0;
+    ns.z[0].page_log2 = def;
+    ns.z[1].first_phys = z0_np;
+    ns.z[1].npages = CDB_PAGER_ZONE_NEW_NPAGES;
+    ns.z[1].base_byte = z0_span;
+    ns.z[1].page_log2 = page_log2;
+
+    /* FSM guard: the UNIFORM->ZONED transition must land a well-formed ZONED
+     * snapshot (mode and count agree) before anything is published. */
+    if (!zone_snapshot_wf(&ns))
+        return CDB_E_STATE;
+
+    len = cdb_pager_zone_table_encode(img, sizeof img, ns.z, ns.count, p->order);
+    if (len == 0)
+        return CDB_E_OUT_OF_BUDGET;
+    /* Publish reads only zone 0 (unchanged bytes), so swapping the snapshot first
+     * is safe. Recover the per-zone frontiers: zone 0 keeps the committed frontier
+     * (so the publish's region page is carved there), zone 1 starts empty. */
+    p->zones = ns;
+    zone_frontiers_recover(p);
+    s = cdb_pager_zones_publish(p, img, len);
+    if (s != CDB_OK) {
+        p->zones = save; /* uncommitted; a reopen recovers the old uniform table */
+        zone_frontiers_recover(p);
+        return s;
+    }
+    /* Donate zone 0's reserved-but-unused headroom [uf[0], z0_np) to the free list
+     * as immediately reusable (freed_seq 0: pages never written). Once data lands
+     * in the higher zone the global append frontier moves past zone 0, so a reopen
+     * marks zone 0's frontier full (contiguity rule) and its untouched headroom
+     * would otherwise be stranded. On the free list it stays reusable across the
+     * reopen, so the default-size metadata/commit path (which carves zone 0 with
+     * may_grow=0) keeps finding pages -- realising the "reuse-only headroom" the C2
+     * frontier-recovery note defers, without a new on-disk frontier format. Setting
+     * the frontier to the zone end then routes every zone-0 allocation through the
+     * free list (never the now-donated frontier range), so no page is handed out
+     * twice. This free-list change co-commits with the published table. */
+    if (p->uf[0] < z0_np) {
+        cdb_status fs = free_push_at(p, p->uf[0], z0_np - p->uf[0], 0);
+        if (fs != CDB_OK) {
+            p->zones = save;
+            zone_frontiers_recover(p);
+            return fs;
+        }
+        p->uf[0] = z0_np;
+    }
+    p->hs.record.page_mode = 1;
+    p->hs.record.incompat_flags |= CDB_FEATURE_PAGE_ZONES;
+    p->dirty = 1;
+    p->alloc_zi = 1u;
+    return CDB_OK;
+}
+
+/* Appends a brand-new zone of page-size class page_log2 to an already-zoned
+ * table, at the end of the current last zone (contiguity), reserving its pages at
+ * the file frontier -- the same open-new mechanism and publish core as C2's
+ * zone_grow, differing only in that the new zone's class is the requested one, not
+ * the grown zone's. Publishes (marks the pager dirty) but does not commit, for the
+ * caller's co-commit. On success p->alloc_zi targets the new zone. FAIL-CLOSED: a
+ * full zone table, a span/frontier overflow (CWE-190), or a publish error rolls
+ * p->zones back and returns the status. */
+static cdb_status zone_open_class(cdb_pager *p, uint8_t page_log2)
+{
+    cdb_zone_snapshot save = p->zones;
+    cdb_zone_snapshot ns = p->zones;
+    unsigned last = ns.count - 1u;
+    unsigned ni = ns.count;
+    uint64_t total, base, end_byte;
+    uint8_t img[256]; /* >= zone_table_len(CDB_PAGER_ZONE_MAX) */
+    size_t len;
+    cdb_status s;
+
+    if (ni >= CDB_PAGER_ZONE_MAX)
+        return CDB_E_OUT_OF_BUDGET; /* zone table full: fail closed, never reuse */
+    total = ns.z[last].first_phys + ns.z[last].npages;
+    if (total < ns.z[last].first_phys)
+        return CDB_E_OUT_OF_BUDGET;
+    if (!zone_mul_ok(ns.z[last].npages, ns.z[last].page_log2, ns.z[last].base_byte, &base))
+        return CDB_E_OUT_OF_BUDGET;
+    if (!zone_mul_ok(CDB_PAGER_ZONE_NEW_NPAGES, page_log2, base, &end_byte))
+        return CDB_E_OUT_OF_BUDGET;
+    ns.z[ni].first_phys = total;
+    ns.z[ni].npages = CDB_PAGER_ZONE_NEW_NPAGES;
+    ns.z[ni].base_byte = base;
+    ns.z[ni].page_log2 = page_log2;
+    ns.count = ni + 1u;
+
+    /* FSM guard: a ZONED->ZONED append must keep the snapshot well-formed (stays
+     * zoned, count within 2..MAX) before it is published. */
+    if (!zone_snapshot_wf(&ns))
+        return CDB_E_STATE;
+
+    len = cdb_pager_zone_table_encode(img, sizeof img, ns.z, ns.count, p->order);
+    if (len == 0)
+        return CDB_E_OUT_OF_BUDGET;
+    p->zones = ns; /* publish reads only zone 0, unchanged, so this is safe */
+    /* The new zone's frontier starts empty at its first page, and the file
+     * frontier must cover up to it so its pages sit above append_point. */
+    p->uf[ni] = ns.z[ni].first_phys;
+    if (p->append_point < ns.z[ni].first_phys)
+        p->append_point = ns.z[ni].first_phys;
+    s = cdb_pager_zones_publish(p, img, len);
+    if (s != CDB_OK) {
+        p->zones = save; /* uncommitted; a reopen recovers the old committed table */
+        return s;
+    }
+    p->alloc_zi = ni;
+    return CDB_OK;
+}
+
+cdb_status cdb_pager_target_page_size(cdb_pager *p, uint8_t page_log2)
+{
+    unsigned i;
+
+    if (p == NULL)
+        return CDB_E_INVALID_ARG;
+    /* Fail-closed class bound (512 B .. 64 KiB): an unsupported size never selects
+     * or creates a zone. */
+    if (page_log2 < CDB_PAGER_ZONE_PAGE_LOG2_MIN || page_log2 > CDB_PAGER_ZONE_PAGE_LOG2_MAX)
+        return CDB_E_INVALID_ARG;
+
+    if (!p->zones.zoned) {
+        /* Uniform file: the default size is zone 0 and needs no table. */
+        if (page_log2 == (uint8_t)p->hs.record.default_page_log2) {
+            p->alloc_zi = 0;
+            return CDB_OK;
+        }
+        /* First non-default size: creating the zone publishes a table, so only the
+         * baton holder may do it. */
+        if (p->read_only || p->private_mode)
+            return CDB_E_STATE;
+        return zone_flip_to_class(p, page_log2);
+    }
+
+    /* Zoned: share the existing zone of this class if there is one (there is at
+     * most one per class). */
+    for (i = 0; i < p->zones.count; i++) {
+        if (p->zones.z[i].page_log2 == page_log2) {
+            p->alloc_zi = i;
+            return CDB_OK;
+        }
+    }
+    if (p->read_only || p->private_mode)
+        return CDB_E_STATE;
+    return zone_open_class(p, page_log2);
 }
 
 cdb_status cdb_pager_zone_free_pages(const cdb_pager *p, unsigned zone_index, uint64_t *pages,
