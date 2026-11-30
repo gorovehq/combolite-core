@@ -30,6 +30,12 @@
 /* Most pages one free-space chain may use; a longer list needs compaction. */
 #define CDB_PAGER_CHAIN_MAX 128u
 
+/* Most pages one multi-page extent may span (ADR-0007 Slice B). A modest cap
+ * bounds the span buffer and guards against an oversized or forged extent_len
+ * driving an out-of-bounds read or an integer overflow of extent_len*page_size
+ * (CWE-190); a larger value falls back to the single-page overflow chain. */
+#define CDB_EXTENT_MAX_PAGES 16u
+
 /* Page sequence numbers are reserved durably in blocks of this size (spec 12.1). */
 #define CDB_SEQ_RESERVE_BLOCK 1024u
 
@@ -112,6 +118,13 @@ typedef struct cdb_pager_config {
     size_t free_cap;
     uint8_t *page_cache;    /* optional: data page cache memory; NULL = disabled */
     size_t page_cache_size; /* size of page_cache in bytes */
+    /* Optional working buffer for multi-page extents (ADR-0007 Slice B). When
+     * NULL (the default), extents are disabled and large overflow values store
+     * as single-page chains exactly as before. When lent, it must hold at least
+     * CDB_EXTENT_MAX_PAGES * page_size bytes; the pager seals/opens a whole
+     * extent span in it as one unit. Caller-owned; never freed by the pager. */
+    uint8_t *extent_scratch;
+    size_t extent_scratch_size;
 } cdb_pager_config;
 
 /* An open pager. All fields are internal; other modules use the functions
@@ -244,6 +257,42 @@ cdb_status cdb_pager_free(cdb_pager *p, uint64_t lid);
 
 /* Returns lid's anchor entry as it stands now (committed or not). */
 cdb_status cdb_pager_lookup(cdb_pager *p, uint64_t lid, cdb_anchor_entry *e);
+
+/* Multi-page extents (ADR-0007 Slice B, spec 14.7.2 extent_len). An extent is a
+ * run of npages physically-contiguous pages allocated and freed as one unit,
+ * addressed by its base logical page id, and sealed/verified as ONE frame of
+ * npages * page_size bytes with a single header and trailer. Overflow/large
+ * values are the only user; single-page allocation is unchanged. All four fail
+ * closed and never leave a partial allocation or return a partial value. */
+
+/* Grants npages (2..CDB_EXTENT_MAX_PAGES) physically-contiguous pages: a logical
+ * id for the base, a contiguous physical run (the first reusable free run large
+ * enough, split at the front, else grown contiguously from the append point),
+ * the base anchor entry recording phys and extent_len = npages, and the
+ * CDB_FEATURE_MULTIPAGE_EXTENT flag set on the file for the next commit.
+ * CDB_E_OUT_OF_BUDGET when npages is 0, 1 or above the cap. */
+cdb_status cdb_pager_alloc_extent(cdb_pager *p, uint32_t npages, uint64_t *base_lid);
+
+/* Returns the whole [base, base+extent_len) run to the free-space list as one
+ * coalesced range and marks the base entry released. CDB_E_NOT_FOUND if the id
+ * has no live extent; CDB_E_INVALID_ARG if it is a single page, not an extent. */
+cdb_status cdb_pager_free_extent(cdb_pager *p, uint64_t base_lid);
+
+/* Seals payload (len bytes, at most the span's capacity) into the extent's span
+ * and programs it as one frame, reusing the page seal at the span size. The base
+ * must be a live extent of exactly npages (as allocated). The caller keeps its
+ * buffer. Needs the pager's extent_scratch (CDB_E_STATE when absent). */
+cdb_status cdb_pager_write_extent(cdb_pager *p, uint64_t base_lid, uint32_t npages,
+                                  const cdb_page_header *tmpl, const void *payload, size_t len);
+
+/* Reads and verifies the whole extent span as one unit into the pager's
+ * extent_scratch; *h gets the decoded header, *body points at the verified value
+ * bytes inside the scratch and *vlen their length. FAIL-CLOSED: a short/torn read
+ * or a tag/CRC mismatch yields CDB_E_CORRUPT (CDB_E_SECURITY for an enclave span)
+ * and never a partial value; a forged extent_len out of range is rejected before
+ * sizing the read. */
+cdb_status cdb_pager_read_extent(cdb_pager *p, uint64_t base_lid, uint32_t npages,
+                                 cdb_page_header *h, const uint8_t **body, size_t *vlen);
 
 /* Replaces the catalog root; written by the next commit (spec 3.2 step 3). */
 void cdb_pager_set_catroot(cdb_pager *p, const cdb_catroot *r);

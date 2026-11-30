@@ -13,6 +13,27 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Large values can be stored in contiguous multi-page extents (#65/#67; ADR-0007
+  slice B).** An overflow / large value was stored as a chain of single pages, each
+  carrying a next-page pointer. The pager now grants a contiguous run of pages
+  (`cdb_pager_alloc_extent`) and the overflow path stores a large value as one
+  multi-page **extent** — sealed and verified as a single `extent_len × page_size`
+  unit, with fewer allocations and no per-page chain overhead. The
+  `CDB_FEATURE_MULTIPAGE_EXTENT` **incompatible** feature flag is set on a file the
+  first time it allocates an extent, so a build that doesn't understand extents
+  refuses the file; a file that never allocates one stays readable by old builds.
+  **Fail-closed:** a torn or corrupt extent (fewer than `extent_len` pages durable,
+  or a failing CRC/AEAD over the span) is rejected (`CDB_E_CORRUPT` /
+  `CDB_E_SECURITY`), never partially returned; with no contiguous run available the
+  value falls back to the single-page chain. Old single-page-chain values read
+  unchanged. Proof: `tests/test_overflow_extent_B.c` — contiguous alloc + split,
+  whole-run free/coalesce, bound rejection, extent store + round-trip, single-unit
+  seal/open, **torn-extent fail-closed**, old-chain back-compat, no-space fallback,
+  feature-flag gating, and the single-page path unchanged. red→green on the extent
+  store; full `ctest` green under `core-cpu-debug` (ASan + UBSan). (Extents are
+  scoped to the overflow/large-value path; general-page and variable-page-size work
+  remain per ADR-0007.)
+
 - **Journal record bodies are now optionally compressed (#75, slice 1 of 2; spec
   §15.3).** The `cdb_codec` (LZMA2) compression already wired for column chunks and
   document bodies (#56 FR2) now also applies to journal record payloads. On append

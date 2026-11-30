@@ -41,6 +41,60 @@ uint64_t cdb_overflow_pages(const cdb_pager *p, size_t len)
     return ((uint64_t)len + room - 1u) / room;
 }
 
+/* Pages a single sealed extent needs to hold len value bytes (ADR-0007 Slice B):
+ * the whole value lives in one frame, so the per-page next pointer and the
+ * header/trailer overhead are paid once, not per page. The same overhead is what
+ * cdb_page_capacity subtracts, so this count always yields a span whose capacity
+ * is >= len. Returns 0 if the count would not fit a uint32 (the caller then falls
+ * back to the single-page chain). */
+static uint32_t overflow_extent_pages(const cdb_pager *p, size_t len)
+{
+    size_t overhead = cdb_page_payload_offset(p->fmt) + cdb_page_trailer_size(p->fmt);
+    uint64_t need = (uint64_t)len + overhead;
+    uint64_t n = (need + p->page_size - 1u) / p->page_size;
+    if (n < 1u)
+        n = 1u;
+    return n > 0xFFFFFFFFu ? 0u : (uint32_t)n;
+}
+
+/* Stores a large value in one contiguous multi-page extent instead of a
+ * single-page chain, when the pager lends an extent scratch buffer, the value
+ * spans multiple pages and a bounded contiguous run is available. Returns CDB_OK
+ * with *first set on success; CDB_E_UNSUPPORTED to signal "not applicable, use
+ * the chain" (fail-open); any other error is a real failure. */
+static cdb_status overflow_try_extent(cdb_pager *p, uint64_t store, const void *data, size_t len,
+                                      size_t room, uint64_t *first)
+{
+    uint32_t npages;
+    uint64_t base = 0;
+    cdb_page_header et;
+    cdb_status s;
+
+    if (p->cfg.extent_scratch == NULL || len <= room)
+        return CDB_E_UNSUPPORTED; /* extents off, or value fits a single page */
+    npages = overflow_extent_pages(p, len);
+    if (npages < 2u || npages > CDB_EXTENT_MAX_PAGES)
+        return CDB_E_UNSUPPORTED; /* single-page span or past the cap: use a chain */
+
+    s = cdb_pager_alloc_extent(p, npages, &base);
+    if (s != CDB_OK)
+        return CDB_E_UNSUPPORTED; /* no extent available: fall back to a chain */
+
+    memset(&et, 0, sizeof et);
+    et.type = CDB_PAGE_TYPE_OVERFLOW;
+    et.flags = (uint8_t)(CDB_PAGE_FLAG_OVERFLOW | CDB_PAGE_FLAG_EXTENT);
+    et.store_id = store;
+    s = cdb_pager_write_extent(p, base, npages, &et, data, len);
+    if (s != CDB_OK) {
+        /* Fail-open (FR7): release the extent and let the single-page chain
+         * store the value; a genuine I/O error resurfaces there uniformly. */
+        (void)cdb_pager_free_extent(p, base);
+        return CDB_E_UNSUPPORTED;
+    }
+    *first = base;
+    return CDB_OK;
+}
+
 cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const void *data,
                                  size_t len, uint8_t *scratch, const uint8_t *okey, size_t oklen,
                                  uint64_t *first)
@@ -70,6 +124,17 @@ cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const
     /* If the entire value fits in a tail nibblet */
     if (len < room && tail_is_nibblet)
         return cdb_nib_put(db, store, CDB_NIB_KIND_OVERFLOW_TAIL, okey, oklen, data, len, first);
+
+    /* Multi-page extent fast path (ADR-0007 Slice B): store the whole value as
+     * one contiguous sealed span. CDB_E_UNSUPPORTED means "not applicable" and
+     * falls through to the single-page chain below (fail-open, FR7). */
+    {
+        cdb_status es = overflow_try_extent(p, store, data, len, room, first);
+        if (es == CDB_OK)
+            return CDB_OK;
+        if (es != CDB_E_UNSUPPORTED)
+            return es;
+    }
 
     memset(&t, 0, sizeof t);
     t.type = CDB_PAGE_TYPE_OVERFLOW;
@@ -156,6 +221,27 @@ cdb_status cdb_overflow_read_db(cdb_db *db, cdb_pager *p, uint64_t first, uint64
         return CDB_E_CORRUPT;
     room = cdb_overflow_room(p);
 
+    /* Extent fast path: a base lid whose anchor entry records extent_len > 1 is
+     * a sealed multi-page span. Verify the whole span and copy; a torn or
+     * tampered span fails closed (FR6/FR8). An old single-page chain has
+     * extent_len 0 and takes the unchanged walk below (AC7/AC12). */
+    if (!cdb_nib_is(first)) {
+        cdb_anchor_entry ae;
+        if (cdb_pager_lookup(p, first, &ae) == CDB_OK && ae.extent_len >= 2) {
+            cdb_page_header eh;
+            const uint8_t *ebody;
+            size_t evlen = 0;
+            s = cdb_pager_read_extent(p, first, ae.extent_len, &eh, &ebody, &evlen);
+            if (s != CDB_OK)
+                return s;
+            if (eh.type != CDB_PAGE_TYPE_OVERFLOW || !(eh.flags & CDB_PAGE_FLAG_EXTENT)
+                || eh.store_id != store || evlen != len)
+                return CDB_E_CORRUPT;
+            memcpy(dst, ebody, len);
+            return CDB_OK;
+        }
+    }
+
     while (len > 0) {
         if (cdb_nib_is(lid)) {
             size_t actual_len = 0;
@@ -202,6 +288,13 @@ cdb_status cdb_overflow_free_db(cdb_db *db, cdb_pager *p, uint64_t first, uint64
     if (len == 0 || first == 0 || p == NULL)
         return CDB_E_CORRUPT;
     room = cdb_overflow_room(p);
+
+    /* Extent fast path: free the whole run as one unit (FR2). */
+    if (!cdb_nib_is(first)) {
+        cdb_anchor_entry ae;
+        if (cdb_pager_lookup(p, first, &ae) == CDB_OK && ae.extent_len >= 2)
+            return cdb_pager_free_extent(p, first);
+    }
 
     while (len > 0) {
         if (cdb_nib_is(lid)) {
