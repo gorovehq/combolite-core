@@ -13,6 +13,21 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Dual-build concurrency flag — `CDB_CONCURRENT` (ADR-0012 slice DB1).** combolite-core
+  can now be built in two profiles: **`CDB_CONCURRENT=OFF` (default)** is the
+  **embeddable** core — byte-for-byte unchanged, no-heap-in-core, single-threaded,
+  microcontroller-safe — and **`CDB_CONCURRENT=ON`** is the **concurrent** profile that
+  (in later slices) MAY use heap/threads in-core (parallel readers / background jobs;
+  single-writer now, MVCC multi-writer adoptable). DB1 adds only the CMake option + the
+  `CDB_CONCURRENT=1` compile define + a host-only guard (`CDB_CONCURRENT=ON` requires
+  `CDB_PROFILE=host`, since an `mcu` build is embeddable by definition); no in-core
+  concurrency feature uses it yet, so both profiles build identical behavior and the full
+  suite is green under each. The "no malloc/threads in core" gate runs on the embeddable
+  (default) build. This supersedes ADR-0010's "core never links threads" boundary and the
+  ADR-0011 facade — in-umbrella consumers (`combolite-serve`) link the concurrent profile
+  and include the core's `src/` headers directly. Concurrency features land under the flag
+  in slices DB2+.
+
 - **String collation via application active keys — completes the index-key family
   (#65; ADR-0009 slice S4 of 4).** String keys were raw-UTF-8 byte order only.
   This adds the "active keys" mechanism (spec 6.2): a new value kind

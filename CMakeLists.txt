@@ -40,6 +40,19 @@ set_property(CACHE CDB_PROFILE PROPERTY STRINGS host mcu)
 if(NOT CDB_PROFILE STREQUAL "host" AND NOT CDB_PROFILE STREQUAL "mcu")
   message(FATAL_ERROR "CDB_PROFILE must be host or mcu, not '${CDB_PROFILE}'")
 endif()
+
+# Concurrency profile (ADR-0012): OFF (default) builds the EMBEDDABLE core --
+# no heap in core, single-threaded, microcontroller-safe; the "no malloc/threads
+# in core" gate runs on this build. ON builds the CONCURRENT core, which MAY use
+# heap/threads in-core (parallel readers / background jobs; single-writer now,
+# MVCC multi-writer adoptable). In-umbrella consumers (combolite-serve) link the
+# concurrent profile. DB1 adds only the flag + the CDB_CONCURRENT define; features
+# land under it in later slices. Concurrency is a host-only capability -- an mcu
+# build is embeddable by definition.
+option(CDB_CONCURRENT "Build the concurrent core profile (threads/heap in-core); OFF = embeddable" OFF)
+if(CDB_CONCURRENT AND NOT CDB_PROFILE STREQUAL "host")
+  message(FATAL_ERROR "CDB_CONCURRENT=ON requires CDB_PROFILE=host (an mcu build is embeddable)")
+endif()
 # Host optimisation (17.6): -O3 and link-time optimisation in optimised
 # builds; -march=native only on request, for builds that never leave this
 # machine.
@@ -186,7 +199,14 @@ else()
     target_compile_options(combolite PRIVATE -march=native)
   endif()
 endif()
+if(CDB_CONCURRENT)
+  # ADR-0012: the concurrent core profile. DB1 only exposes the macro; in-core
+  # concurrency features (parallel readers / background jobs) gate on it in later
+  # slices. With it OFF the core is byte-for-byte the embeddable build.
+  target_compile_definitions(combolite PUBLIC CDB_CONCURRENT=1)
+endif()
 message(STATUS "CDB_PROFILE=${CDB_PROFILE}")
+message(STATUS "CDB_CONCURRENT=${CDB_CONCURRENT}")
 
 # The optional accelerator library, combolite_accel (spec 18.1, 18.5):
 # never part of the core, host profile only, with a CUDA backend, a Vulkan
