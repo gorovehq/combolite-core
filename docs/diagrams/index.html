@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>combolite code-flow diagrams</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f8fa; --panel: #ffffff; --ink: #1a1d23; --muted: #555b66;
+    --line: #d9dde3; --accent: #0a6c4d; --accent-ink: #063b2a; --focus: #0a6c4d;
+    --tag: #e6f4ee;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1116; --panel: #161b22; --ink: #e6e9ef; --muted: #9aa3b2;
+      --line: #2a313c; --accent: #3fb98a; --accent-ink: #bfe9d8; --focus: #3fb98a;
+      --tag: #11291f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.55 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    padding: 2rem 1rem;
+  }
+  main { max-width: 56rem; margin: 0 auto; }
+  a { color: var(--accent); }
+  a:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  .lede { color: var(--muted); margin: 0 0 1.75rem; }
+  h2 { font-size: 1.05rem; margin: 2rem 0 .75rem; border-bottom: 1px solid var(--line); padding-bottom: .4rem; }
+  ul.cards { list-style: none; margin: 0; padding: 0; display: grid; gap: .9rem; }
+  li.card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 1rem 1.15rem;
+  }
+  li.card h3 { margin: 0 0 .3rem; font-size: 1.05rem; }
+  li.card h3 a { text-decoration: none; }
+  li.card h3 a:hover { text-decoration: underline; }
+  li.card p { margin: .3rem 0 .5rem; color: var(--muted); font-size: .95rem; }
+  .meta { font-size: .82rem; color: var(--muted); }
+  .tag {
+    display: inline-block; background: var(--tag); color: var(--accent-ink);
+    border: 1px solid var(--line); border-radius: 999px; padding: .05rem .55rem;
+    font-size: .76rem; margin-right: .4rem;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }
+  footer { margin-top: 2.5rem; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>combolite code-flow diagrams</h1>
+  <p class="lede">
+    Granular, code-backed visual documentation of combolite's subsystems &mdash; one diagram per
+    resolved epic, generated with <a href="https://github.com/tt-a1i/archify">archify</a> from pinned
+    repository evidence. Produced under the "archify after every epic" standing rule.
+  </p>
+
+  <h2>combolite-core</h2>
+  <ul class="cards">
+    <li class="card">
+      <h3><a href="adr-0009-keys/key-build-flow.html">Order-preserving index keys</a></h3>
+      <p>
+        Dataflow of the ADR-0009 key pipeline: a row value through <code>cdb_table</code>
+        <code>key_part()</code> dispatch (the <code>indexable()</code> gate; <code>BLOB_REF</code>
+        non-indexable) into the per-slice encoders in <code>cdb_key.c</code> (scalar, decimal&nbsp;S1,
+        array/object&nbsp;S2, vector&nbsp;S3, collated&nbsp;S4), the shared
+        <code>put_rank</code>/<code>put_escaped</code> primitives, <code>cdb_key_compare</code>
+        (memcmp), and the <code>cdb_index</code> B-tree.
+      </p>
+      <p class="meta"><span class="tag">dataflow</span>ADR-0009 &middot; pinned <code>24a31ad</code></p>
+    </li>
+    <li class="card">
+      <h3><a href="pager-subsystem/pager-subsystem.html">Pager subsystem</a></h3>
+      <p>
+        Architecture map of the pager (the zoned-file substrate for ADR-0007/0008): the public API
+        over catalog B-tree resolution and the allocator/free-chain, the physical map, page
+        seal/open crypto (<code>cdb_page</code> &rarr; <code>cdb_crypto</code>/<code>cdb_crc32c</code>,
+        mbedtls), and the <code>cdb_storage</code> vtable down to the host file. Commit path flushes
+        dirty nodes, seals pages, writes free-chains + catroot + header checkpoint.
+      </p>
+      <p class="meta"><span class="tag">architecture</span>ADR-0007/0008 &middot; pinned <code>24a31ad</code></p>
+    </li>
+  </ul>
+
+  <h2>combolite-serve (sibling repo)</h2>
+  <ul class="cards">
+    <li class="card">
+      <h3><a href="../../../combolite-serve/docs/diagrams/async-pool/pool-lifecycle.html">Worker-pool lifecycle</a></h3>
+      <p>
+        Workflow of the SV1 worker pool (ADR-0010/0012 async + dual-build): <code>submit</code>/
+        <code>try_submit</code> into the bounded ring queue, <code>worker_main</code> dequeue+run, and
+        the planned per-worker <code>cdb_db</code> session that includes combolite-core
+        <code>src/</code> directly (<code>CDB_CONCURRENT=ON</code>). Fail-closed returns
+        <code>CDBS_E_AGAIN</code>/<code>CDBS_E_SHUTDOWN</code>.
+      </p>
+      <p class="meta"><span class="tag">workflow</span>ADR-0010/0012 &middot; combolite-serve <code>978bdaf</code></p>
+    </li>
+  </ul>
+  <p class="meta">
+    The combolite-serve link resolves inside the consolidated umbrella checkout, where
+    <code>combolite-core</code> and <code>combolite-serve</code> sit side by side. In an isolated
+    combolite-core clone it points at the sibling repo on GitHub:
+    <a href="https://github.com/gorovehq/combolite-serve/blob/main/docs/diagrams/async-pool/pool-lifecycle.html">gorovehq/combolite-serve</a>.
+  </p>
+
+  <footer>
+    See <a href="../adr/README.md">the ADR index</a> for the decisions behind each subsystem.
+    Diagrams are code-backed and pinned to a commit; regenerate them when the subsystem changes
+    (archify-after-every-epic).
+  </footer>
+</main>
+</body>
+</html>
