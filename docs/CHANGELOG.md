@@ -13,6 +13,38 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Order-preserving index key for DECIMAL — decimal columns are now indexable
+  (#65; ADR-0009 slice S1 of 4).** A DECIMAL could not be indexed (`add_index`
+  failed `CDB_E_INVALID_ARG`) because two decimals of different scale aren't
+  comparable by their raw `scale + unscaled` bytes. `cdb_key_decimal` (new
+  `CDB_KEY_RANK_DECIMAL`) encodes a **full arbitrary-precision, scale-normalised,
+  order-preserving** key: sign class (negative < zero < positive), a scale-
+  invariant biased adjusted exponent, then an order-preserving significand
+  (most-significant digit first, trailing zeros stripped, terminated). Equal
+  numeric values key to **byte-identical** bytes regardless of scale
+  (`1.0 == 1.00 == 10e-1`); larger-magnitude negatives sort lower; the scheme is
+  not limited to compact `|unscaled| < 10^38`. Fail-closed on a non-canonical
+  input (`CDB_E_INVALID_ARG`) or a key that would exceed the buffer
+  (`CDB_E_BUFFER_TOO_SMALL`, no partial key, sticky error). DECIMAL is admitted in
+  the table's `indexable()` + `key_part()`; `cdb_key_compare`, the index node
+  format and the B-tree are **unchanged** (the key is just more rank-tagged,
+  memcmp-orderable bytes). Proof: `tests/test_key_decimal_S1.c` — order-preserving
+  across sign/magnitude/precision (red→green), scale-normalised equality, negative
+  ordering, arbitrary precision past 10^38, over-long/non-canonical fail-closed,
+  compare-still-memcmp, and an end-to-end DECIMAL-column index range scan in
+  decimal order. ARRAY/OBJECT keys (S2), VECTOR equality key (S3) and collation
+  (S4) follow.
+
+### Fixed
+
+- **Widening an indexed column to DECIMAL is refused (fail-closed).** Making
+  DECIMAL indexable (above) would otherwise have let an indexed `INT` column be
+  widened to `DECIMAL` even though `INT` and `DECIMAL` index keys are encoded
+  differently (`CDB_KEY_RANK_INT` 0x30 vs `CDB_KEY_RANK_DECIMAL` 0x34) — leaving
+  the index with mixed-encoding, mis-ordered keys. `cdb_table_widen_column` now
+  refuses it (`CDB_E_STATE`); a key-identical widen (`F32 → F64`) stays allowed.
+  An index rebuild on widen is future work.
+
 - **Per-store page sizes — a store selects a page-size zone at create (#65/#67;
   ADR-0008 slice C3 of 3, completing the zoned-file epic).** C1 landed zoned
   *resolution* and C2 the zone-aware *allocator*; both let a test target a zone

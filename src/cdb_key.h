@@ -25,6 +25,7 @@
 #define CDB_KEY_RANK_FALSE 0x20u
 #define CDB_KEY_RANK_TRUE 0x21u
 #define CDB_KEY_RANK_INT 0x30u
+#define CDB_KEY_RANK_DECIMAL 0x34u
 #define CDB_KEY_RANK_FLOAT 0x38u
 #define CDB_KEY_RANK_TIMESTAMP 0x40u
 #define CDB_KEY_RANK_STRING 0x50u
@@ -48,6 +49,17 @@ cdb_status cdb_key_bool(cdb_key_builder *k, int v);
 cdb_status cdb_key_int(cdb_key_builder *k, int64_t v);
 /* All NaNs encode as one value that sorts after +infinity; -0 encodes as +0. */
 cdb_status cdb_key_f64(cdb_key_builder *k, double v);
+/* Order-preserving, scale-normalised key for a DECIMAL whose numeric value is
+ * unscaled * 10^(-scale). unscaled_be is the unscaled integer in shortest
+ * big-endian two's complement (canonical, per cdb_value_decimal_is_canonical).
+ * The key is value-based: two decimals of equal value encode to identical
+ * bytes regardless of scale (1.0 == 1.00 == 10e-1), and memcmp order matches
+ * numeric order across the full signed range at any precision (not limited to
+ * compact |unscaled| < 10^38). Rejects non-canonical input with
+ * CDB_E_INVALID_ARG; fails closed with CDB_E_BUFFER_TOO_SMALL and no partial
+ * key when the key would exceed the builder buffer (spec 14.8.4, ADR-0009). */
+cdb_status cdb_key_decimal(cdb_key_builder *k, uint64_t scale, const uint8_t *unscaled_be,
+                           size_t unscaled_len);
 cdb_status cdb_key_timestamp(cdb_key_builder *k, int64_t ticks);
 /* Zero bytes are escaped (00 -> 00 FF) and the component ends with 00 00,
  * so a string sorts before any longer string it prefixes. */

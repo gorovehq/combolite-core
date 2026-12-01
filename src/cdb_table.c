@@ -76,12 +76,13 @@ static int type_ok(int type)
     return type > (int)CDB_TYPE_NULL && type < (int)CDB_TYPE_UNKNOWN;
 }
 
-/* Index keys exist for these (cdb_key.h). DECIMAL, ARRAY, OBJECT and VECTOR
- * are deliberately not indexable (#40 FR5, deferred): they have no
- * order-preserving byte-key form yet, so a B-tree over them could not range
- * or compare correctly. Adding one is #42/future work; attempting to index
- * such a column returns CDB_E_INVALID_ARG (add_index), not silent wrong
- * ordering. */
+/* Index keys exist for these (cdb_key.h). DECIMAL gained an order-preserving,
+ * scale-normalised key in ADR-0009 slice S1 (cdb_key_decimal), so it is now
+ * indexable. ARRAY, OBJECT and VECTOR are still deliberately not indexable
+ * (#40 FR5, deferred to ADR-0009 slices S2/S3): they have no order-preserving
+ * byte-key form yet, so a B-tree over them could not range or compare
+ * correctly. Attempting to index such a column returns CDB_E_INVALID_ARG
+ * (add_index), not silent wrong ordering. */
 static int indexable(int type)
 {
     switch (type) {
@@ -89,6 +90,7 @@ static int indexable(int type)
     case CDB_TYPE_INT:
     case CDB_TYPE_F64:
     case CDB_TYPE_F32:
+    case CDB_TYPE_DECIMAL:
     case CDB_TYPE_TIMESTAMP:
     case CDB_TYPE_REF:
     case CDB_TYPE_STRING:
@@ -531,6 +533,9 @@ static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found)
     case CDB_TYPE_INT: return cdb_key_int(kb, v->as.i64);
     case CDB_TYPE_F64: return cdb_key_f64(kb, v->as.f64);
     case CDB_TYPE_F32: return cdb_key_f64(kb, (double)v->as.f32);
+    case CDB_TYPE_DECIMAL:
+        return cdb_key_decimal(kb, v->as.decimal.scale, v->as.decimal.unscaled,
+                               v->as.decimal.unscaled_len);
     case CDB_TYPE_TIMESTAMP: return cdb_key_timestamp(kb, v->as.ts.ticks);
     case CDB_TYPE_REF: return cdb_key_ref(kb, v->as.ref.store_id, v->as.ref.entry_id);
     case CDB_TYPE_STRING: return cdb_key_string(kb, (const char *)v->payload, v->payload_len);
@@ -2168,9 +2173,17 @@ static cdb_status do_widen(cdb_db *db, uint64_t store, table *t, uint64_t next, 
         return CDB_E_INVALID_ARG;
     if (c->def_len)
         return CDB_E_INVALID_ARG; /* its default would have the old type */
+    /* An indexed column can only be widened when the new type's index key is
+     * ENCODED THE SAME as the old one. INT->DECIMAL changes the key form
+     * (CDB_KEY_RANK_INT 0x30 vs CDB_KEY_RANK_DECIMAL 0x34 -- ADR-0009 S1), so the
+     * existing INT-keyed index entries would no longer order against new
+     * DECIMAL-keyed values: a mixed-encoding, mis-ordered index. Refuse it
+     * (CDB_E_STATE) rather than silently corrupt the index -- an index rebuild on
+     * widen is future work. F32->F64 is safe: both encode through cdb_key_f64, so
+     * the key bytes are identical and the index stays consistent. */
     for (i = 0; i < t->nidx; i++)
         for (j = 0; j < t->idx[i].n; j++)
-            if (t->idx[i].fields[j] == a->id && !indexable((int)a->type))
+            if (t->idx[i].fields[j] == a->id && a->type == CDB_TYPE_DECIMAL)
                 return CDB_E_STATE;
     c->type = (uint8_t)a->type;
     return save(db, store, t, next, 1);

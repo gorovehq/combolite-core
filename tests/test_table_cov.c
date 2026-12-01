@@ -308,14 +308,15 @@ static void test_cov_create_validation(void)
     pk[1] = 0;
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, create_expect(cols, 2, pk, 2, 0));
 
-    /* Primary-key column of a non-indexable type (decimal). */
+    /* Primary-key column of a non-indexable type (array). DECIMAL became
+     * indexable in ADR-0009 S1; ARRAY/OBJECT/VECTOR remain non-indexable. */
     {
         cdb_table_column dc[1];
         unsigned dpk = 0;
         memset(dc, 0, sizeof dc);
         dc[0].name = "d";
         dc[0].name_len = 1;
-        dc[0].type = CDB_TYPE_DECIMAL;
+        dc[0].type = CDB_TYPE_ARRAY;
         TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, create_expect(dc, 1, &dpk, 1, 0));
     }
 
@@ -439,9 +440,13 @@ static void test_cov_find_scan_errors(void)
     arr_end(&k);
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_find(&db, T, k.b, k.n, &entry, &found));
 
-    /* find: a non-indexable value (decimal) in the key array. */
+    /* find: a non-indexable value (a nested array) in the key array. DECIMAL is
+     * now indexable (ADR-0009 S1); ARRAY/OBJECT/VECTOR remain non-indexable, so a
+     * nested array value in the key is still rejected. */
     arr_begin(&k);
-    cdb_value_write_decimal_i64(&k.w, 0, 5);
+    cdb_value_begin_array(&k.w);
+    cdb_value_write_int(&k.w, 1);
+    cdb_value_end_array(&k.w);
     arr_end(&k);
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_find(&db, T, k.b, k.n, &entry, &found));
 
@@ -489,8 +494,10 @@ static void test_cov_schema_change_errors(void)
     /* widen: unknown column. */
     TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_table_widen_column(&db, T, 999999u, CDB_TYPE_DECIMAL));
 
-    /* widen: an indexed int column to decimal (non-indexable target). F_ID is
-     * the primary-key column and has no default. */
+    /* widen: an indexed int column to decimal. DECIMAL is now indexable
+     * (ADR-0009 S1), but INT and DECIMAL index keys are encoded differently, so
+     * re-typing an indexed column would leave a mixed-encoding index -- refused
+     * (CDB_E_STATE). F_ID is the primary-key column and has no default. */
     TEST_ASSERT_EQUAL_INT(CDB_E_STATE, cdb_table_widen_column(&db, T, F_ID, CDB_TYPE_DECIMAL));
 
     /* drop_index: the primary key's index (0) stays; an unknown number. */
@@ -511,11 +518,12 @@ static void test_cov_schema_change_errors(void)
         TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_create_index(&db, T, &bad, 1, 0, &ix));
     }
 
-    /* create_index: a non-indexable column (a freshly added decimal). */
+    /* create_index: a non-indexable column (a freshly added array). DECIMAL
+     * became indexable in ADR-0009 S1; ARRAY/OBJECT/VECTOR remain non-indexable. */
     memset(&c, 0, sizeof c);
     c.name = "amount";
     c.name_len = 6;
-    c.type = CDB_TYPE_DECIMAL;
+    c.type = CDB_TYPE_ARRAY;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_table_add_column(&db, T, &c, &dfid));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_create_index(&db, T, &dfid, 1, 0, &ix));
 
