@@ -77,12 +77,13 @@ static int type_ok(int type)
 }
 
 /* Index keys exist for these (cdb_key.h). DECIMAL gained an order-preserving,
- * scale-normalised key in ADR-0009 slice S1 (cdb_key_decimal), so it is now
- * indexable. ARRAY, OBJECT and VECTOR are still deliberately not indexable
- * (#40 FR5, deferred to ADR-0009 slices S2/S3): they have no order-preserving
- * byte-key form yet, so a B-tree over them could not range or compare
- * correctly. Attempting to index such a column returns CDB_E_INVALID_ARG
- * (add_index), not silent wrong ordering. */
+ * scale-normalised key in ADR-0009 slice S1 (cdb_key_decimal). ARRAY and
+ * OBJECT gained order-preserving, canonical, escaped composite keys in slice S2
+ * (cdb_key_array / cdb_key_object), so both are now indexable. VECTOR is still
+ * deliberately not indexable (#40 FR5, deferred to ADR-0009 slice S3): it has
+ * no order-preserving byte-key form yet, so a B-tree over it could not range or
+ * compare correctly. Attempting to index such a column returns
+ * CDB_E_INVALID_ARG (add_index), not silent wrong ordering. */
 static int indexable(int type)
 {
     switch (type) {
@@ -94,7 +95,9 @@ static int indexable(int type)
     case CDB_TYPE_TIMESTAMP:
     case CDB_TYPE_REF:
     case CDB_TYPE_STRING:
-    case CDB_TYPE_BINARY: return 1;
+    case CDB_TYPE_BINARY:
+    case CDB_TYPE_ARRAY:
+    case CDB_TYPE_OBJECT: return 1;
     default: return 0;
     }
 }
@@ -524,7 +527,9 @@ static cdb_status normalize(cdb_db *db, const table *t, const uint8_t *in, size_
 
 /* -------------------------------------------------------- keys */
 
-static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found)
+/* `order` is the file byte order, needed to iterate ARRAY/OBJECT values when
+ * building a composite key (ADR-0009 slice S2). */
+static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found, cdb_byte_order order)
 {
     if (!found)
         return cdb_key_null(kb);
@@ -540,6 +545,8 @@ static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found)
     case CDB_TYPE_REF: return cdb_key_ref(kb, v->as.ref.store_id, v->as.ref.entry_id);
     case CDB_TYPE_STRING: return cdb_key_string(kb, (const char *)v->payload, v->payload_len);
     case CDB_TYPE_BINARY: return cdb_key_binary(kb, v->payload, v->payload_len);
+    case CDB_TYPE_ARRAY: return cdb_key_array(kb, v, order);
+    case CDB_TYPE_OBJECT: return cdb_key_object(kb, v, order);
     default: return CDB_E_CORRUPT;
     }
 }
@@ -566,7 +573,7 @@ static cdb_status row_key(cdb_db *db, const table *t, const idx *x, const uint8_
             return s;
         if (!found)
             *null = 1;
-        if ((s = key_part(&kb, &v, found)) != CDB_OK)
+        if ((s = key_part(&kb, &v, found, db->pager.order)) != CDB_OK)
             return s == CDB_E_BUFFER_TOO_SMALL ? CDB_E_OVERFLOW : s;
     }
     if ((!x->unique || *null) && (s = cdb_key_u64(&kb, entry)) != CDB_OK)
@@ -600,7 +607,7 @@ static cdb_status array_key(cdb_db *db, const idx *x, const uint8_t *arr, size_t
             return CDB_E_INVALID_ARG;
         if (item.type != CDB_TYPE_NULL && !indexable((int)item.type))
             return CDB_E_INVALID_ARG;
-        if ((s = key_part(&kb, &item, item.type != CDB_TYPE_NULL)) != CDB_OK)
+        if ((s = key_part(&kb, &item, item.type != CDB_TYPE_NULL, o)) != CDB_OK)
             return s == CDB_E_BUFFER_TOO_SMALL ? CDB_E_OVERFLOW : s;
         n++;
     }

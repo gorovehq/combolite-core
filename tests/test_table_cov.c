@@ -308,15 +308,16 @@ static void test_cov_create_validation(void)
     pk[1] = 0;
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, create_expect(cols, 2, pk, 2, 0));
 
-    /* Primary-key column of a non-indexable type (array). DECIMAL became
-     * indexable in ADR-0009 S1; ARRAY/OBJECT/VECTOR remain non-indexable. */
+    /* Primary-key column of a non-indexable type (vector). DECIMAL became
+     * indexable in ADR-0009 S1 and ARRAY/OBJECT in S2; VECTOR is the only type
+     * still non-indexable (until ADR-0009 S3). */
     {
         cdb_table_column dc[1];
         unsigned dpk = 0;
         memset(dc, 0, sizeof dc);
         dc[0].name = "d";
         dc[0].name_len = 1;
-        dc[0].type = CDB_TYPE_ARRAY;
+        dc[0].type = CDB_TYPE_VECTOR;
         TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, create_expect(dc, 1, &dpk, 1, 0));
     }
 
@@ -440,13 +441,15 @@ static void test_cov_find_scan_errors(void)
     arr_end(&k);
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_find(&db, T, k.b, k.n, &entry, &found));
 
-    /* find: a non-indexable value (a nested array) in the key array. DECIMAL is
-     * now indexable (ADR-0009 S1); ARRAY/OBJECT/VECTOR remain non-indexable, so a
-     * nested array value in the key is still rejected. */
+    /* find: a non-indexable value (a vector) in the key array. DECIMAL is now
+     * indexable (ADR-0009 S1) and ARRAY/OBJECT in S2; VECTOR is the only type
+     * still non-indexable (until ADR-0009 S3), so a vector value in the key is
+     * still rejected. */
     arr_begin(&k);
-    cdb_value_begin_array(&k.w);
-    cdb_value_write_int(&k.w, 1);
-    cdb_value_end_array(&k.w);
+    {
+        float vv[1] = {1.0f};
+        cdb_value_write_vector(&k.w, CDB_VEC_F32, 1, vv);
+    }
     arr_end(&k);
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_find(&db, T, k.b, k.n, &entry, &found));
 
@@ -518,12 +521,13 @@ static void test_cov_schema_change_errors(void)
         TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_create_index(&db, T, &bad, 1, 0, &ix));
     }
 
-    /* create_index: a non-indexable column (a freshly added array). DECIMAL
-     * became indexable in ADR-0009 S1; ARRAY/OBJECT/VECTOR remain non-indexable. */
+    /* create_index: a non-indexable column (a freshly added vector). DECIMAL
+     * became indexable in ADR-0009 S1 and ARRAY/OBJECT in S2; VECTOR is the only
+     * type still non-indexable (until ADR-0009 S3). */
     memset(&c, 0, sizeof c);
     c.name = "amount";
     c.name_len = 6;
-    c.type = CDB_TYPE_ARRAY;
+    c.type = CDB_TYPE_VECTOR;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_table_add_column(&db, T, &c, &dfid));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_table_create_index(&db, T, &dfid, 1, 0, &ix));
 

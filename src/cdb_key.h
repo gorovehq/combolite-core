@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "combolite/cdb_common.h"
+#include "combolite/cdb_value.h"
 
 #define CDB_KEY_RANK_NULL 0x10u
 #define CDB_KEY_RANK_FALSE 0x20u
@@ -31,6 +32,21 @@
 #define CDB_KEY_RANK_STRING 0x50u
 #define CDB_KEY_RANK_BINARY 0x58u
 #define CDB_KEY_RANK_REF 0x60u
+/* Composite ranks (ADR-0009 slice S2). Placed after every scalar rank (REF
+ * 0x60), so a composite column sorts after all scalars. An ARRAY/OBJECT
+ * component is a rank byte, then each element/field emitted as its own
+ * rank-tagged, self-delimiting sub-key in order, then a 0x00 end marker.
+ * Because 0x00 sorts below every rank byte (all >= 0x10), the end marker is a
+ * universal "below all" terminator: a prefix array/object sorts before any
+ * extension of it, and element-wise memcmp order equals element order. */
+#define CDB_KEY_RANK_ARRAY 0x68u
+#define CDB_KEY_RANK_OBJECT 0x70u
+
+/* Recursion cap when building a composite key. Stricter than
+ * CDB_VALUE_MAX_DEPTH (32) so key building fails closed earlier than value
+ * decoding, keeping the C stack bounded on a microcontroller. Over-deep
+ * nesting fails with CDB_E_DEPTH and no partial key. */
+#define CDB_KEY_MAX_DEPTH 16u
 
 /* Appends components to a caller buffer. Errors are sticky: after the
  * first failure (CDB_E_BUFFER_TOO_SMALL, CDB_E_INVALID_ARG) every call
@@ -66,6 +82,24 @@ cdb_status cdb_key_timestamp(cdb_key_builder *k, int64_t ticks);
 cdb_status cdb_key_string(cdb_key_builder *k, const char *s, size_t len);
 cdb_status cdb_key_binary(cdb_key_builder *k, const void *data, size_t len);
 cdb_status cdb_key_ref(cdb_key_builder *k, uint64_t store_id, uint64_t entry_id);
+/* Order-preserving composite key for an ARRAY value (ADR-0009 slice S2). Each
+ * element is emitted as its own rank-tagged, self-delimiting sub-key in element
+ * order under CDB_KEY_RANK_ARRAY, then a 0x00 end marker, so element-wise
+ * memcmp order equals array order and a prefix array sorts before any array
+ * that extends it. Nested arrays/objects recurse within CDB_KEY_MAX_DEPTH.
+ * Fails closed with no partial key: CDB_E_DEPTH (over-deep), CDB_E_INVALID_ARG
+ * (wrong-typed argument, malformed value, or a non-indexable leaf such as a
+ * VECTOR element -- indexable until ADR-0009 S3), CDB_E_BUFFER_TOO_SMALL
+ * (over-long, which the table gate maps to CDB_E_OVERFLOW). The error is
+ * sticky, so a sequence can be checked once through k->error. */
+cdb_status cdb_key_array(cdb_key_builder *k, const cdb_value *array, cdb_byte_order order);
+/* As cdb_key_array for an OBJECT value (ADR-0009 slice S2). Fields are emitted
+ * in ascending field-ID order (the canonical stored order), each as a
+ * rank-tagged integer field sub-key followed by its value sub-key, under
+ * CDB_KEY_RANK_OBJECT, then a 0x00 end marker. Two objects with the same
+ * contents in different declared order therefore key byte-identical. Same
+ * fail-closed contract as cdb_key_array. */
+cdb_status cdb_key_object(cdb_key_builder *k, const cdb_value *object, cdb_byte_order order);
 /* Raw big-endian 64-bit suffix, used to make non-unique index keys unique by
  * appending the entry ID (spec 14.8.3). */
 cdb_status cdb_key_u64(cdb_key_builder *k, uint64_t v);

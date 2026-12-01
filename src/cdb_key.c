@@ -296,6 +296,144 @@ cdb_status cdb_key_ref(cdb_key_builder *k, uint64_t store_id, uint64_t entry_id)
     return s;
 }
 
+/* Writes one literal byte after reserving room for it; sticky on failure, so a
+ * composite sub-key is never left half-built. Used for the 0x00 end marker that
+ * closes an array or object component. */
+static cdb_status put_byte(cdb_key_builder *k, uint8_t b)
+{
+    cdb_status s = room(k, 1);
+    if (s == CDB_OK)
+        k->buf[k->len++] = b;
+    return s;
+}
+
+/* Composite key encoding (ADR-0009 slice S2). A single recursive dispatcher is
+ * the one source of element/field encoding, shared by cdb_key_array,
+ * cdb_key_object and every nested level, so scalar handling cannot diverge
+ * between the top level and a nested one.
+ *
+ * Scalars emit their existing rank-tagged, self-delimiting sub-key. A container
+ * emits its rank byte, then every element (array) or field-sub-key + value
+ * (object) in order, then a 0x00 end marker. Because 0x00 sorts below every
+ * rank byte (all >= 0x10) and below the integer field-key rank (0x30), the end
+ * marker is a universal below-all terminator: a prefix composite sorts before
+ * any composite that extends it, and element-wise memcmp order equals element
+ * order. Objects iterate in ascending field-ID (canonical) order, so two
+ * objects with the same contents key byte-identical regardless of declared
+ * order.
+ *
+ * Fails closed with no usable partial key: the depth guard at each container
+ * entry returns CDB_E_DEPTH; a non-indexable leaf (VECTOR, blob ref, unknown
+ * tag) or a malformed/un-iterable value sets CDB_E_INVALID_ARG; an over-long
+ * key sets CDB_E_BUFFER_TOO_SMALL through room(). Every error is sticky, so once
+ * one is set every later call no-ops and the caller discards the key. */
+static cdb_status encode_value(cdb_key_builder *k, const cdb_value *v, cdb_byte_order order,
+                               unsigned depth)
+{
+    cdb_status s;
+    if (k->error != CDB_OK)
+        return k->error;
+    switch (v->type) {
+    case CDB_TYPE_NULL: return cdb_key_null(k);
+    case CDB_TYPE_BOOL: return cdb_key_bool(k, v->as.boolean);
+    case CDB_TYPE_INT: return cdb_key_int(k, v->as.i64);
+    case CDB_TYPE_F64: return cdb_key_f64(k, v->as.f64);
+    case CDB_TYPE_F32: return cdb_key_f64(k, (double)v->as.f32);
+    case CDB_TYPE_DECIMAL:
+        return cdb_key_decimal(k, v->as.decimal.scale, v->as.decimal.unscaled,
+                               v->as.decimal.unscaled_len);
+    case CDB_TYPE_TIMESTAMP: return cdb_key_timestamp(k, v->as.ts.ticks);
+    case CDB_TYPE_REF: return cdb_key_ref(k, v->as.ref.store_id, v->as.ref.entry_id);
+    case CDB_TYPE_STRING: return cdb_key_string(k, (const char *)v->payload, v->payload_len);
+    case CDB_TYPE_BINARY: return cdb_key_binary(k, v->payload, v->payload_len);
+    case CDB_TYPE_ARRAY: {
+        cdb_value_iter it;
+        cdb_value item;
+        int done;
+        if (depth >= CDB_KEY_MAX_DEPTH)
+            return k->error = CDB_E_DEPTH;
+        if ((s = put_rank(k, CDB_KEY_RANK_ARRAY, 0)) != CDB_OK)
+            return s;
+        if (cdb_value_array_iter(v, order, &it) != CDB_OK)
+            return k->error = CDB_E_INVALID_ARG;
+        for (;;) {
+            if (cdb_value_array_next(&it, &item, &done) != CDB_OK)
+                return k->error = CDB_E_INVALID_ARG;
+            if (done)
+                break;
+            if ((s = encode_value(k, &item, order, depth + 1u)) != CDB_OK)
+                return s;
+        }
+        return put_byte(k, 0x00u);
+    }
+    case CDB_TYPE_OBJECT: {
+        cdb_value_iter it;
+        cdb_value val;
+        uint64_t field_id;
+        int done;
+        if (depth >= CDB_KEY_MAX_DEPTH)
+            return k->error = CDB_E_DEPTH;
+        if ((s = put_rank(k, CDB_KEY_RANK_OBJECT, 0)) != CDB_OK)
+            return s;
+        if (cdb_value_object_iter(v, order, &it) != CDB_OK)
+            return k->error = CDB_E_INVALID_ARG;
+        for (;;) {
+            if (cdb_value_object_next(&it, &field_id, &val, &done) != CDB_OK)
+                return k->error = CDB_E_INVALID_ARG;
+            if (done)
+                break;
+            /* Field IDs are schema-assigned and bounded well below 2^63, so the
+             * cast is value-preserving and cdb_key_int stays monotonic in the
+             * field ID; its rank byte (0x30) also keeps the field sub-key above
+             * the 0x00 end marker (the empty-object prefix case). */
+            if ((s = cdb_key_int(k, (int64_t)field_id)) != CDB_OK)
+                return s;
+            if ((s = encode_value(k, &val, order, depth + 1u)) != CDB_OK)
+                return s;
+        }
+        return put_byte(k, 0x00u);
+    }
+    default:
+        /* VECTOR (until ADR-0009 S3), blob ref, or an unknown variable tag: no
+         * order-preserving leaf key, rejected the same as the scalar gate. */
+        return k->error = CDB_E_INVALID_ARG;
+    }
+}
+
+cdb_status cdb_key_array(cdb_key_builder *k, const cdb_value *array, cdb_byte_order order)
+{
+    size_t start;
+    cdb_status s;
+    if (k->error != CDB_OK)
+        return k->error;
+    if (array == NULL || array->type != CDB_TYPE_ARRAY)
+        return k->error = CDB_E_INVALID_ARG;
+    /* Honour the header contract: on any failure (over-deep, over-long,
+     * non-indexable leaf) leave NO partial key -- the incremental encoder may
+     * have appended sub-keys before the fault, so roll the length back. The
+     * sticky error stays set. */
+    start = k->len;
+    s = encode_value(k, array, order, 0u);
+    if (s != CDB_OK)
+        k->len = start;
+    return s;
+}
+
+cdb_status cdb_key_object(cdb_key_builder *k, const cdb_value *object, cdb_byte_order order)
+{
+    size_t start;
+    cdb_status s;
+    if (k->error != CDB_OK)
+        return k->error;
+    if (object == NULL || object->type != CDB_TYPE_OBJECT)
+        return k->error = CDB_E_INVALID_ARG;
+    start = k->len;
+    s = encode_value(k, object, order, 0u);
+    if (s != CDB_OK)
+        k->len = start; /* no partial key on failure (header contract) */
+    return s;
+}
+
 cdb_status cdb_key_u64(cdb_key_builder *k, uint64_t v)
 {
     cdb_status s = room(k, 8);
