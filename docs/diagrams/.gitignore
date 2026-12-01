@@ -1,0 +1,5 @@
+# archify finalize/browser-check receipt sidecars (provenance, not committed)
+*.finalize.json
+*.finalize-summary.json
+*.browser-check.json
+*.delivery.json

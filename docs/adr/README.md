@@ -8,6 +8,10 @@ File a new ADR when a change establishes or alters a trust boundary, a public co
 wire format, the public C99 API), the memory model, crash-safety guarantees, or another choice a
 future contributor would otherwise have to re-derive.
 
+> **Code-flow diagrams:** granular, code-backed visual docs of each resolved epic's subsystem live
+> in [`docs/diagrams/`](../diagrams/index.html) (ADR-0009 key pipeline, the pager subsystem, and the
+> ADR-0010/0012 async serving layer). Regenerated per the archify-after-every-epic rule.
+
 ## Format
 
 Use the template below; number sequentially (`NNNN-kebab-title.md`). Status is one of
