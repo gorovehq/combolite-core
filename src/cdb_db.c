@@ -1163,9 +1163,9 @@ static cdb_status raise_block_counters(cdb_db *db)
         }
         if (!valid)
             continue;
-        for (i = 0; i < r.nblocks; i++) {
-            uint64_t store = r.blocks[i].store;
-            uint64_t end = r.blocks[i].first + CDB_COORD_ID_BLOCK;
+        for (i = 0; i < r.nranges; i++) {
+            uint64_t store = r.ranges[i].store;
+            uint64_t end = r.ranges[i].start_id + r.ranges[i].count;
             cdb_store_info info;
             s = cdb_catalog_get_store(&db->catalog, store, &info);
             if (s == CDB_E_NOT_FOUND || (s == CDB_OK && (info.flags & CDB_STORE_DROPPED)))
@@ -1180,22 +1180,26 @@ static cdb_status raise_block_counters(cdb_db *db)
     return CDB_OK;
 }
 
-/* Drops any held block from this slot's table whose store was dropped or
- * whose catalog counter is now at or past the block's end (spec 5.9.3). */
+/* Drops any held range from this slot's table whose store was dropped or whose
+ * catalog counter is now at or past the range's end (spec 5.9.3; ADR-0013 C1).
+ * A range is only released whole here: the reconcile path raises every store's
+ * counter to each held range's end (raise_block_counters) before this runs, so
+ * a reconciled range is fully past its end. */
 static cdb_status prune_held_blocks(cdb_db *db)
 {
     unsigned i = 0;
     cdb_status s;
     if (!db->has_catalog)
         return CDB_OK;
-    while (i < db->coord.me.nblocks) {
-        uint64_t store = db->coord.me.blocks[i].store;
-        uint64_t first = db->coord.me.blocks[i].first;
+    while (i < db->coord.me.nranges) {
+        uint64_t store = db->coord.me.ranges[i].store;
+        uint64_t start = db->coord.me.ranges[i].start_id;
+        uint64_t count = db->coord.me.ranges[i].count;
         cdb_store_info info;
         s = cdb_catalog_get_store(&db->catalog, store, &info);
         if (s == CDB_E_NOT_FOUND || (s == CDB_OK && (info.flags & CDB_STORE_DROPPED))
-            || (s == CDB_OK && info.next_entry_id >= first + CDB_COORD_ID_BLOCK)) {
-            if ((s = cdb_coord_drop_block(&db->coord, store, first)) != CDB_OK)
+            || (s == CDB_OK && info.next_entry_id >= start && info.next_entry_id - start >= count)) {
+            if ((s = cdb_coord_release_range(&db->coord, store, start, count)) != CDB_OK)
                 return s;
             continue;
         }
@@ -1215,33 +1219,28 @@ static cdb_status prune_held_blocks(cdb_db *db)
  * CDB_COORD_MAX_BLOCKS stores could not continue until it closed. */
 static cdb_status release_held_blocks(cdb_db *db)
 {
-    unsigned i = 0, r;
+    unsigned i = 0;
     cdb_status s;
     if (!db->has_catalog || db->in_tx)
         return CDB_OK;
-    while (i < db->coord.me.nblocks) {
-        uint64_t store = db->coord.me.blocks[i].store;
-        uint64_t first = db->coord.me.blocks[i].first;
-        uint64_t used_to = first + CDB_COORD_ID_BLOCK; /* no range left: used up */
-        int range = -1;
+    while (i < db->nid_ranges) {
+        uint64_t store = db->id_ranges[i].store;
+        uint64_t first = db->id_ranges[i].end - CDB_COORD_ID_BLOCK; /* block start */
+        uint64_t used_to = db->id_ranges[i].next;                   /* IDs handed out */
         cdb_store_info info;
-        for (r = 0; r < db->nid_ranges; r++)
-            if (db->id_ranges[r].store == store && db->id_ranges[r].next >= first
-                && db->id_ranges[r].next <= first + CDB_COORD_ID_BLOCK) {
-                used_to = db->id_ranges[r].next;
-                range = (int)r;
-            }
         if ((s = cdb_catalog_get_store(&db->catalog, store, &info)) != CDB_OK
             && s != CDB_E_NOT_FOUND)
             return s;
         if (s == CDB_OK && info.next_entry_id < used_to) {
-            i++; /* not recorded yet: keep it */
+            i++; /* used part not recorded yet: keep the block */
             continue;
         }
-        if ((s = cdb_coord_drop_block(&db->coord, store, first)) != CDB_OK)
+        /* The used part is recorded (or the store is gone): give back the whole
+         * block's coord range, including the unused tail, and drop the in-memory
+         * range. A distinct-store block is a whole range (no split). */
+        if ((s = cdb_coord_release_range(&db->coord, store, first, CDB_COORD_ID_BLOCK)) != CDB_OK)
             return s;
-        if (range >= 0)
-            db->id_ranges[range] = db->id_ranges[--db->nid_ranges];
+        db->id_ranges[i] = db->id_ranges[--db->nid_ranges];
     }
     return CDB_OK;
 }
@@ -1367,7 +1366,7 @@ static cdb_status merge_journals(cdb_db *db, int keep_in_use)
                 return s;
             slot_in_use = svalid && (srec.flags & CDB_COORD_JOURNAL) != 0;
         }
-        if (svalid && srec.nblocks > 0)
+        if (svalid && srec.nranges > 0)
             has_blocks = 1;
         if ((s = cursor_open(db, slot, &cur[n], &usable)) != CDB_OK)
             return s;
@@ -2599,8 +2598,8 @@ static cdb_status db_peek_entry_in(cdb_db *db, uint64_t store, const uint64_t *n
         for (i = 0; i < db->nid_ranges; i++) {
             unsigned j;
             int held = 0;
-            for (j = 0; j < db->coord.me.nblocks; j++)
-                if (db->coord.me.blocks[j].store == db->id_ranges[i].store)
+            for (j = 0; j < db->coord.me.nranges; j++)
+                if (db->coord.me.ranges[j].store == db->id_ranges[i].store)
                     held = 1;
             if (!held) {
                 db->id_ranges[i] = db->id_ranges[--db->nid_ranges];
@@ -3314,7 +3313,7 @@ cdb_status cdb_tx_commit(cdb_db *db)
      * CDB_E_OUT_OF_BUDGET, and a failure that breaks the database marks it
      * failed, which the next call reports. */
     if (s == CDB_OK && !db->in_tx && db->op_depth == 0
-        && db->coord.me.nblocks > CDB_COORD_MAX_BLOCKS / 2 && cdb_db_reconcile(db) == CDB_OK) {
+        && db->coord.me.nranges > CDB_COORD_MAX_RANGES / 2 && cdb_db_reconcile(db) == CDB_OK) {
         db_lock(db);
         (void)release_held_blocks(db);
         db_unlock(db);
@@ -3563,7 +3562,7 @@ static cdb_status reconcile_hold_body(cdb_db *db, int closing)
         int in_use = (journal_slot(db)->state & COMPANION_IN_USE) != 0;
         cdb_pager_set_guard(&db->pager, pager_coord_guard, &db->coord);
         if (db->applied != watermark_of(db) || db->pager.dirty || in_use != keep_in_use
-            || db->last_tx > db->my_mark || db->coord.me.nblocks > 0) {
+            || db->last_tx > db->my_mark || db->coord.me.nranges > 0) {
             if ((s = cdb_doc_flush_pools(db)) != CDB_OK || (s = raise_block_counters(db)) != CDB_OK
                 || (s = stage_own_mark(db)) != CDB_OK)
                 return on_baton_err(db, s);
@@ -4105,7 +4104,7 @@ static void db_wipe_crypto(cdb_db *db)
  * its journal pending, for the baton holder to merge. */
 static cdb_status close_pending(cdb_db *db)
 {
-    int keep = db->last_tx > db->my_mark || db->coord.me.nblocks > 0;
+    int keep = db->last_tx > db->my_mark || db->coord.me.nranges > 0;
     cdb_status s;
 
     if (db->unsynced > 0) {

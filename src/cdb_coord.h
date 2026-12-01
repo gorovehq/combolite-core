@@ -40,11 +40,17 @@
 #include "combolite/cdb_env.h"
 #include "cdb_endian.h"
 
-#define CDB_COORD_HALF 512u      /* bytes per slot half (spec 14.5.2) */
-#define CDB_COORD_MAX 64u        /* most coordinators this build tracks */
-#define CDB_COORD_MAX_BLOCKS 21u /* held entry-ID blocks per slot (spec 5.9.3) */
-#define CDB_COORD_ID_BLOCK 1024u /* entry IDs per claimed block (spec 5.9.3) */
-#define CDB_COORD_MAX_LOBBY 16u  /* lobby files looked at per scan */
+#define CDB_COORD_HALF 512u       /* bytes per slot half (spec 14.5.2) */
+#define CDB_COORD_MAX 64u         /* most coordinators this build tracks */
+#define CDB_COORD_MAX_RANGES 14u  /* held entry-ID ranges per slot (ADR-0013 C1):
+                                   * 14 * 24 = 336 bytes fills [160,496) exactly */
+#define CDB_COORD_ID_BLOCK 1024u  /* entry IDs a caller claims per block (spec 5.9.3):
+                                   * the db-side claim granularity, coalesced into
+                                   * ranges on disk (ADR-0013 C1) */
+#define CDB_COORD_MAX_BLOCKS 21u  /* in-memory held-block slots a db process tracks
+                                   * (cdb_db id_ranges cap, spec 5.9.3); the on-disk
+                                   * held-ID set is ranges (CDB_COORD_MAX_RANGES) */
+#define CDB_COORD_MAX_LOBBY 16u   /* lobby files looked at per scan */
 #define CDB_COORD_DIR 172u       /* longest coord/ folder path, with its zero */
 #define CDB_COORD_PATH 220u      /* the folder plus "/" and the longest name */
 /* #42 FR4.8 DEFER: CDB_COORD_MAX is compile-fixed at 64 — the slot count is not
@@ -119,11 +125,16 @@ typedef struct cdb_coord_rec {
     uint64_t issued;
     uint64_t clock;  /* published by the primary */
     uint64_t pinned; /* archive committed sequence its readers use */
-    uint8_t nblocks;
-    struct cdb_coord_block {
+    uint8_t nranges; /* held entry-ID ranges in use (0..CDB_COORD_MAX_RANGES) */
+    /* Held entry-ID ranges (ADR-0013 C1, spec 5.9.3): a bounded fixed array,
+     * kept in canonical form at every persisted state -- ascending by
+     * (store, start_id), non-overlapping, maximally coalesced, each count >= 1.
+     * Entry i is on disk at [160 + 24*i, 160 + 24*(i+1)). */
+    struct cdb_coord_range {
         uint64_t store;
-        uint64_t first;
-    } blocks[CDB_COORD_MAX_BLOCKS];
+        uint64_t start_id; /* first held entry ID of this run */
+        uint64_t count;    /* consecutive IDs held; count >= 1 */
+    } ranges[CDB_COORD_MAX_RANGES];
     uint64_t status_start; /* when the operation began; 0 when idle */
 } cdb_coord_rec;
 
@@ -131,7 +142,10 @@ typedef struct cdb_coord_rec {
 void cdb_coord_encode(const cdb_coord_rec *r, cdb_byte_order order, uint8_t *out);
 /* Decodes and checks one half. CDB_E_CORRUPT for a wrong magic, byte order
  * or CRC; CDB_E_UNSUPPORTED for another epoch; CDB_E_MALFORMED for nonzero
- * reserved bytes, an unknown role or too many blocks. */
+ * reserved bytes, an unknown role, too many ranges, or a non-canonical range
+ * array (out of order, overlapping, non-coalesced-adjacent, or count 0 --
+ * ADR-0013 C1). Fuzz/torn input yields only CDB_E_CORRUPT / CDB_E_MALFORMED /
+ * CDB_OK: never a hang, undefined behaviour, or a garbage range. */
 cdb_status cdb_coord_decode(const uint8_t *in, cdb_byte_order order, cdb_coord_rec *r);
 
 /* Timing and capacity. Zero fields take the provisional defaults of spec
@@ -273,7 +287,7 @@ cdb_status cdb_coord_respond(cdb_coord *c, int *handover);
 void cdb_coord_status_begin(cdb_coord *c, uint8_t op, cdb_coord_status_save *save);
 void cdb_coord_status_end(cdb_coord *c, const cdb_coord_status_save *save);
 
-/* Lets go of every held entry-ID block (a fresh database closing alone). */
+/* Lets go of every held entry-ID range (a fresh database closing alone). */
 void cdb_coord_forget_blocks(cdb_coord *c);
 
 /* Raises the slot's transaction-counter high-water mark to hwm and makes it
@@ -331,13 +345,30 @@ cdb_status cdb_coord_set_journal(cdb_coord *c, int in_use);
 /* Publishes the archive committed sequence this process reads (spec 5.9.7). */
 cdb_status cdb_coord_publish_pin(cdb_coord *c, uint64_t seq);
 
+/* Claims count consecutive entry IDs for store, starting at or above floor,
+ * through append -> settle -> choose (spec 5.9.3, 14.5.2; ADR-0013 C1). The
+ * claimed run coalesces with an adjacent same-store held range, so a
+ * sequential claim stays one range. CDB_E_OVERFLOW when the slot already holds
+ * CDB_COORD_MAX_RANGES non-adjacent runs and the new one cannot coalesce (the
+ * tx must split or back off -- fail-closed, no partial claim). With no other
+ * live coordinator, no settle wait is needed. count must be >= 1. */
+cdb_status cdb_coord_claim_range(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t count,
+                                 uint64_t *start_id);
+
+/* Releases the held sub-span [start_id, start_id + count) for store once
+ * reconciliation has recorded it (spec 5.9.3; ADR-0013 C1). A sub-span equal
+ * to a whole range drops it; an edge sub-span trims it; an interior sub-span
+ * splits it into <= 2 ranges (CDB_E_OVERFLOW if that would exceed
+ * CDB_COORD_MAX_RANGES -- the span is kept, never lost). Releasing a span that
+ * is not held is an idempotent no-op (CDB_OK). */
+cdb_status cdb_coord_release_range(cdb_coord *c, uint64_t store, uint64_t start_id, uint64_t count);
+
 /* Claims a block of CDB_COORD_ID_BLOCK consecutive entry IDs for store,
- * starting at or above floor, through append -> settle -> choose (spec 5.9.3,
- * 14.5.2). With no other live coordinator, no settle wait is needed. */
+ * starting at or above floor (cdb_coord_claim_range with that count). */
 cdb_status cdb_coord_claim_block(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t *first);
 
-/* Drops the held block (store, first) from this slot's table once
- * reconciliation has raised the catalog counter past its end (spec 5.9.3). */
+/* Releases the held block [first, first + CDB_COORD_ID_BLOCK)
+ * (cdb_coord_release_range with that count). */
 cdb_status cdb_coord_drop_block(cdb_coord *c, uint64_t store, uint64_t first);
 
 /* Refreshes the live coordinator list if older than half a heartbeat

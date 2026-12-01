@@ -1,6 +1,7 @@
-/* Entry-ID blocks (spec 5.9.3): a process holds at most CDB_COORD_MAX_BLOCKS
- * claimed blocks, so commits must give them back as they go, and one
- * transaction that needs more says so with CDB_E_OUT_OF_BUDGET. */
+/* Entry-ID ranges (spec 5.9.3, ADR-0013 C1): a process holds at most
+ * CDB_COORD_MAX_RANGES non-adjacent claimed runs, so commits must give them
+ * back as they go, and one transaction that needs more distinct runs says so
+ * with CDB_E_OUT_OF_BUDGET. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
@@ -17,7 +18,7 @@
 #define PAGE_LOG2 10u
 #define PAGE (1u << PAGE_LOG2)
 #define NODES 16u
-#define POOLS (CDB_COORD_MAX_BLOCKS + 9u) /* more stores than blocks a slot holds */
+#define POOLS (CDB_COORD_MAX_RANGES + 9u) /* more stores than ranges a slot holds */
 
 static uint8_t env_arena[CDB_FAULTENV_MAX_FILES * 3u * FCAP];
 static cdb_fault_record env_records[CDB_FAULTENV_MAX_FILES * 8192u];
@@ -115,7 +116,7 @@ static void test_commits_give_blocks_back(void)
         TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
         TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, insert_one(pool[i]), "insert");
         TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
-        TEST_ASSERT_TRUE(db.coord.me.nblocks <= CDB_COORD_MAX_BLOCKS / 2 + 1);
+        TEST_ASSERT_TRUE(db.coord.me.nranges <= CDB_COORD_MAX_RANGES / 2 + 1);
     }
     /* And each store takes more after its block was given back */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
@@ -134,7 +135,7 @@ static void test_one_transaction_over_the_limit(void)
     for (i = 0; i < POOLS && s == CDB_OK; i++)
         s = insert_one(pool[i]);
     TEST_ASSERT_EQUAL_INT(CDB_E_OUT_OF_BUDGET, s);
-    TEST_ASSERT_EQUAL_UINT(CDB_COORD_MAX_BLOCKS + 1u, i);
+    TEST_ASSERT_EQUAL_UINT(CDB_COORD_MAX_RANGES + 1u, i);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_abort(&db));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
