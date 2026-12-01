@@ -1,6 +1,7 @@
 /* Order-preserving key encoding (spec 14.8.4). */
 #include <string.h>
 
+#include "combolite/cdb_value.h"
 #include "cdb_endian.h"
 #include "cdb_key.h"
 
@@ -79,6 +80,162 @@ cdb_status cdb_key_f64(cdb_key_builder *k, double v)
      * Positive: set the sign bit (sorts above every negative). */
     bits = (bits & UINT64_C(0x8000000000000000)) ? ~bits : bits | UINT64_C(0x8000000000000000);
     put_u64(k, bits);
+    return CDB_OK;
+}
+
+/* DECIMAL (spec 14.8.4, ADR-0009). The classic order-preserving decimal
+ * scheme: a sign-class prefix (negative < zero < positive), then for a
+ * non-zero value a body built from |value| -- a biased adjusted exponent
+ * (the power-of-ten position of the most-significant digit) followed by the
+ * significand, one byte per digit, terminated. A value < 1 has a negative
+ * adjusted exponent, whose length and magnitude bytes are bit-complemented so
+ * that a smaller number (larger |exponent|) sorts lower. For a negative value
+ * the whole body is bit-complemented, the same "larger magnitude sorts lower"
+ * trick cdb_key_int/cdb_key_f64 use for negatives.
+ *
+ * The adjusted exponent is scale-invariant and trailing significand zeros are
+ * stripped, so equal values with different scales (1.0, 1.00, 10e-1) encode to
+ * identical bytes. Arbitrary precision: the significand is a digit run, not a
+ * fixed-width integer, so |unscaled| is not limited to 10^38.
+ *
+ * Bounds are fixed and checked up front; the whole key is reserved before any
+ * byte is written (put_rank), so an over-long decimal fails closed with
+ * CDB_E_BUFFER_TOO_SMALL and never leaves a truncated, mis-ordered key. */
+enum {
+    /* Largest unscaled magnitude accepted, in bytes. 256 bytes is ~617
+     * decimal digits -- already far past any key buffer, so anything larger
+     * cannot fit a key and is rejected as CDB_E_BUFFER_TOO_SMALL. */
+    DEC_MAG_MAX = 256,
+    /* ceil(DEC_MAG_MAX * 8 * log10(2)) rounded up; the most decimal digits a
+     * DEC_MAG_MAX-byte magnitude can have. */
+    DEC_DIG_MAX = 640,
+    /* sign(1) + exp_sign(1) + exp_len(1) + exp_mag(8) + significand + term(1). */
+    DEC_OUT_MAX = DEC_DIG_MAX + 12
+};
+
+cdb_status cdb_key_decimal(cdb_key_builder *k, uint64_t scale, const uint8_t *unscaled_be,
+                           size_t unscaled_len)
+{
+    uint8_t mag[DEC_MAG_MAX];    /* working magnitude, base 256, big-endian */
+    uint8_t dig[DEC_DIG_MAX];    /* decimal digits, least-significant first */
+    uint8_t out[DEC_OUT_MAX];    /* assembled component, after the rank byte */
+    size_t ndig = 0, out_len, body_start, low, i;
+    uint64_t exp_mag;
+    int negative, exp_neg, nonzero, allzero;
+    cdb_status s;
+
+    if (k->error != CDB_OK)
+        return k->error;
+    /* Canonical is the caller's contract (spec 14.6.5). A non-canonical or
+     * null unscaled integer is rejected before anything is encoded. */
+    if (unscaled_be == NULL || !cdb_value_decimal_is_canonical(unscaled_be, unscaled_len))
+        return k->error = CDB_E_INVALID_ARG;
+    if (unscaled_len > (size_t)DEC_MAG_MAX)
+        return k->error = CDB_E_BUFFER_TOO_SMALL;
+
+    /* Magnitude = |unscaled|. Negative inputs are two's-complement negated in
+     * place (invert then add one, big-endian carry). Canonical input negates
+     * within its own length, so no byte is lost. */
+    negative = (unscaled_be[0] & 0x80u) != 0;
+    memcpy(mag, unscaled_be, unscaled_len);
+    if (negative) {
+        unsigned carry = 1;
+        for (i = unscaled_len; i-- > 0;) {
+            unsigned vv = (unsigned)(uint8_t)~mag[i] + carry;
+            mag[i] = (uint8_t)vv;
+            carry = vv >> 8;
+        }
+    }
+
+    /* Base-256 magnitude to decimal digits by repeated division by ten; each
+     * remainder is the next least-significant digit. Stops at zero, so the
+     * most-significant digit is non-zero (no leading zeros). */
+    allzero = 1;
+    for (i = 0; i < unscaled_len; i++)
+        allzero &= mag[i] == 0;
+    nonzero = !allzero;
+    while (nonzero) {
+        unsigned rem = 0, all0 = 1;
+        for (i = 0; i < unscaled_len; i++) {
+            unsigned cur = (rem << 8) | mag[i];
+            mag[i] = (uint8_t)(cur / 10u);
+            rem = cur % 10u;
+            all0 &= mag[i] == 0;
+        }
+        dig[ndig++] = (uint8_t)rem; /* ndig <= DEC_DIG_MAX by construction */
+        if (all0)
+            nonzero = 0;
+    }
+
+    /* Zero: a single sign-class byte, between every negative and positive key.
+     * Any scale of zero collapses here, so 0, 0.0 and 0.00 share one key. */
+    if (ndig == 0) {
+        if ((s = put_rank(k, CDB_KEY_RANK_DECIMAL, 1)) != CDB_OK)
+            return s;
+        k->buf[k->len++] = 0x01u;
+        return CDB_OK;
+    }
+
+    /* Adjusted exponent = position of the most-significant digit =
+     * (ndig - 1) - scale. Scale-invariant: padding trailing zeros raises ndig
+     * and scale together, leaving it unchanged. Computed as a sign plus a
+     * uint64 magnitude, choosing the subtraction direction so neither side
+     * underflows. */
+    {
+        uint64_t e_pos = (uint64_t)(ndig - 1);
+        if (scale <= e_pos) {
+            exp_neg = 0;
+            exp_mag = e_pos - scale;
+        } else {
+            exp_neg = 1;
+            exp_mag = scale - e_pos;
+        }
+    }
+
+    out_len = 0;
+    out[out_len++] = negative ? 0x00u : 0x02u; /* sign class */
+    body_start = out_len;
+    out[out_len++] = exp_neg ? 0x01u : 0x02u; /* exponent sign: neg sorts below */
+    {
+        uint8_t em[8];
+        unsigned l = 0;
+        uint64_t t = exp_mag;
+        while (t != 0) {
+            em[l++] = (uint8_t)(t & 0xFFu);
+            t >>= 8;
+        }
+        /* Length byte then big-endian magnitude. For a negative exponent both
+         * are bit-complemented so larger |exponent| (a smaller value) sorts
+         * lower. */
+        out[out_len++] = exp_neg ? (uint8_t)~(uint8_t)l : (uint8_t)l;
+        while (l-- > 0) {
+            uint8_t b = em[l];
+            out[out_len++] = exp_neg ? (uint8_t)~b : b;
+        }
+    }
+
+    /* Significand, most-significant digit first, trailing zeros stripped (they
+     * are already captured by the adjusted exponent, so stripping them keeps
+     * equal values byte-identical). One byte per digit, value digit+1, so the
+     * 0x00 terminator sorts below every digit and a shorter significand sorts
+     * before a longer one that extends it. */
+    low = 0;
+    while (low < ndig && dig[low] == 0)
+        low++;
+    for (i = ndig; i-- > low;)
+        out[out_len++] = (uint8_t)(dig[i] + 1u);
+    out[out_len++] = 0x00u;
+
+    /* Negative value: complement the whole body so larger magnitude sorts
+     * lower. The sign-class byte is left as-is. */
+    if (negative)
+        for (i = body_start; i < out_len; i++)
+            out[i] = (uint8_t)~out[i];
+
+    if ((s = put_rank(k, CDB_KEY_RANK_DECIMAL, out_len)) != CDB_OK)
+        return s;
+    memcpy(k->buf + k->len, out, out_len);
+    k->len += out_len;
     return CDB_OK;
 }
 
