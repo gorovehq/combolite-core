@@ -1,5 +1,21 @@
 {
   "metrics": {
+    "commit_node_flushes": {
+      "count": 3,
+      "tol": 0.0
+    },
+    "commit_page_seals": {
+      "count": 40,
+      "tol": 0.0
+    },
+    "index_scan_cmps": {
+      "count": 10,
+      "tol": 0.0
+    },
+    "index_scan_nodes": {
+      "count": 11,
+      "tol": 0.0
+    },
     "key_build_bytes": {
       "count": 7139,
       "tol": 0.0

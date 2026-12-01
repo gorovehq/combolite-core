@@ -122,4 +122,13 @@ cdb_status cdb_index_seek(cdb_index_cursor *c, cdb_index *ix, uint8_t *page, con
 cdb_status cdb_index_next(cdb_index_cursor *c, uint8_t *key, size_t kcap, size_t *klen, void *val,
                           size_t vcap, size_t *vlen, int *done);
 
+#ifdef CDB_PERF_COUNTERS
+#include "cdb_perf.h"
+/* Perf-gate accessors (#113 slice 2), instrumented build only. Return/zero the
+ * live TU-local cdb_index range-scan counters (index_scan_nodes, index_scan_cmps);
+ * driven only by cdb_index_seek + cdb_index_next. */
+const cdb_perf_counters *cdb_index_perf_read(void);
+void cdb_index_perf_reset(void);
+#endif
+
 #endif
