@@ -175,7 +175,7 @@ static void test_clean_close_under_live_peer_reclaims_slot(void)
          * first-granted index (a leak would hand out a fresh, higher slot). */
         TEST_ASSERT_TRUE_MESSAGE(p2.db.coord.me.slot <= first_slot,
                                  "coordinator slot grew: a clean close leaked its slot (B2/AC4)");
-        TEST_ASSERT_TRUE_MESSAGE(p2.db.coord.me.slot < CDB_COORD_MAX, "slot exhaustion (AC4)");
+        TEST_ASSERT_TRUE_MESSAGE(p2.db.coord.me.slot < p2.db.coord.nslots, "slot exhaustion (AC4)");
 
         cdb_faultenv_advance(&fe, 10 * 1000 * 1000);
 
@@ -191,10 +191,11 @@ static void test_clean_close_under_live_peer_reclaims_slot(void)
         /* AC5 / B2: a CLEAN close while a peer is live must succeed and release
          * the slot — never a false CDB_E_BUSY, never CDB_E_STATE. */
         s = cdb_db_close(&p2.db);
-        TEST_ASSERT_NOT_EQUAL_MESSAGE(CDB_E_BUSY, s,
-                                      "clean close under a live peer falsely reported busy (B2/AC5)");
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(
+            CDB_E_BUSY, s, "clean close under a live peer falsely reported busy (B2/AC5)");
         TEST_ASSERT_NOT_EQUAL_MESSAGE(CDB_E_STATE, s, "no CDB_E_STATE at close (B3/AC6)");
-        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, s, "clean close must succeed and release the slot (FR2)");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, s,
+                                      "clean close must succeed and release the slot (FR2)");
 
         /* AC4 at the lock level: once p2 has fully closed, no residual lock is
          * held on its behalf — the baseline (p1's) count stays constant. */

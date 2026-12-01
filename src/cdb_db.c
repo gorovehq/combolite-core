@@ -847,7 +847,8 @@ static cdb_status open_journal(cdb_db *db, unsigned slot)
     if ((s = cdb_journal_open(&db->rj, &db->rj_st, db->pager.order)) != CDB_OK)
         cdb_storage_close(&db->rj_st);
     else
-        journal_setup_codec(db, &db->rj); /* #75: enable body (de)compression on the recovery journal */
+        journal_setup_codec(db,
+                            &db->rj); /* #75: enable body (de)compression on the recovery journal */
     return s;
 }
 
@@ -1152,12 +1153,14 @@ static cdb_status raise_block_counters(cdb_db *db)
     cdb_status s;
     if (!db->has_catalog)
         return CDB_OK;
-    for (sl = 0; sl < db->coord.cfg.max_coords; sl++) {
+    for (sl = 0; sl < db->coord.hi; sl++) {
         cdb_coord_rec r;
         int valid = 0;
         if (sl == db->coord.me.slot) {
             r = db->coord.me;
             valid = 1;
+        } else if (!cdb_coord_slot_listed(&db->coord, sl)) {
+            continue; /* only listed slots hold ranges -- no open storm (ADR-0013 C2) */
         } else if ((s = cdb_coord_read_slot(&db->coord, sl, &r, &valid)) != CDB_OK) {
             return s;
         }
@@ -1198,7 +1201,8 @@ static cdb_status prune_held_blocks(cdb_db *db)
         cdb_store_info info;
         s = cdb_catalog_get_store(&db->catalog, store, &info);
         if (s == CDB_E_NOT_FOUND || (s == CDB_OK && (info.flags & CDB_STORE_DROPPED))
-            || (s == CDB_OK && info.next_entry_id >= start && info.next_entry_id - start >= count)) {
+            || (s == CDB_OK && info.next_entry_id >= start
+                && info.next_entry_id - start >= count)) {
             if ((s = cdb_coord_release_range(&db->coord, store, start, count)) != CDB_OK)
                 return s;
             continue;
@@ -1337,25 +1341,88 @@ static void wsring_publish_reconcile(cdb_db *db, const struct ws_ring_acc *acc)
  * recovery or as the last to close, removes them once they are folded in
  * (5.9.5). keep_in_use is 0 at recovery and when the last live process
  * closes, 1 otherwise. */
+/* The most journal-bearing slots one merge folds in at once (ADR-0013 C2).
+ * The slot count is now dynamic, but a single reconcile only ever has a handful
+ * of live/dead journal slots; this bounds the fixed cursor array so no VLA or
+ * heap is needed on the merge path, and more than this fails closed. */
+#define CDB_DB_MERGE_CURSORS 64u
+
+/* Which slots have a journal file (main.<s>.cdb) in the working directory
+ * (ADR-0013 C2): a crashed or pending session's journal can outlive its coord
+ * slot file, so the merge enumerates journals directly, not just coord slots,
+ * and still opens only the files that exist (no 0..cap storm). */
+struct journal_scan {
+    uint8_t *bm;  /* bit s: main.<s>.cdb exists */
+    unsigned cap; /* bits in bm (the sized slot count) */
+    unsigned hi;  /* one past the highest journal slot seen */
+};
+
+static int on_journal_name(void *arg, const char *name)
+{
+    struct journal_scan *j = (struct journal_scan *)arg;
+    static const char pre[] = "main.", suf[] = ".cdb";
+    size_t len = strlen(name), plen = sizeof pre - 1, slen = sizeof suf - 1, dn, i;
+    unsigned v = 0;
+    if (len <= plen + slen || memcmp(name, pre, plen) != 0
+        || memcmp(name + len - slen, suf, slen) != 0)
+        return 0; /* not main.<n>.cdb (rotation .new is .cdb.new -> rejected) */
+    dn = len - plen - slen;
+    if (dn < 1 || dn > 5 || (dn > 1 && name[plen] == '0'))
+        return 0;
+    for (i = 0; i < dn; i++) {
+        char ch = name[plen + i];
+        if (ch < '0' || ch > '9')
+            return 0;
+        v = v * 10u + (unsigned)(ch - '0');
+    }
+    if (v >= j->cap)
+        return 0; /* outside the sized slot range */
+    if (v + 1u > j->hi)
+        j->hi = v + 1u;
+    j->bm[v >> 3] |= (uint8_t)(1u << (v & 7u));
+    return 0;
+}
+
 static cdb_status merge_journals(cdb_db *db, int keep_in_use)
 {
-    struct jcursor cur[CDB_COORD_MAX];
+    struct jcursor cur[CDB_DB_MERGE_CURSORS];
+    uint8_t jbm[(CDB_COORD_SLOTS_MAX + 7u) / 8u]; /* bounded, stack: journal slots */
+    struct journal_scan js;
     int in_use = (journal_slot(db)->state & COMPANION_IN_USE) != 0;
     int recovering = !keep_in_use && db->journal_st.ops == NULL;
     int exists, usable, marks_moved = 0, has_blocks = 0, removed = 0;
     uint64_t base_wm = watermark_of(db);
-    unsigned n = 0, slot, i;
+    unsigned n = 0, slot, i, merge_hi;
     struct ws_ring_acc ws_acc; /* #60 B1: folded write-set keys for the ring */
     cdb_status s;
 
     ws_acc.active = wsring_active(db);
     ws_acc.overflow = 0;
     ws_acc.n = 0;
+    /* Refresh which slots have a coord file, and which have a journal file, so
+     * the loop reads only slots that exist and runs to hi, never 0..cap
+     * (ADR-0013 C2: no open storm) -- without dropping a journal whose coord
+     * slot file is already gone. */
+    if ((s = cdb_coord_relist(&db->coord)) != CDB_OK)
+        return s;
+    js.bm = jbm;
+    js.cap = db->coord.nslots;
+    js.hi = 0;
+    memset(jbm, 0, ((size_t)db->coord.nslots + 7u) / 8u);
+    if (db->env.ops->list != NULL
+        && (s = db->env.ops->list(db->env.ctx, db->workdir, on_journal_name, &js)) != CDB_OK)
+        return s;
+    merge_hi = db->coord.hi > js.hi ? db->coord.hi : js.hi;
     db->applied = base_wm;
-    for (slot = 0; slot < db->coord.cfg.max_coords; slot++) {
+    for (slot = 0; slot < merge_hi; slot++) {
         cdb_coord_rec srec;
         int svalid = 0, slot_in_use = 0;
-        int dead = slot != db->coord.me.slot && !db->coord.peers[slot].live;
+        int dead, has_journal = (int)((unsigned)(jbm[slot >> 3] >> (slot & 7u)) & 1u);
+        if (slot != db->coord.me.slot && !cdb_coord_slot_listed(&db->coord, slot) && !has_journal)
+            continue; /* no coord file and no journal: nothing to merge, and no open for it */
+        if (n == CDB_DB_MERGE_CURSORS)
+            return CDB_E_OUT_OF_BUDGET; /* more journal slots than one merge folds */
+        dead = slot != db->coord.me.slot && !db->coord.peers[slot].live;
         if (slot == db->coord.me.slot) {
             srec = db->coord.me;
             svalid = 1;
@@ -1965,10 +2032,22 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
         return s;
     if ((s = env_sync_dir(db, db->parent)) != CDB_OK)
         return s;
-    if ((s = cdb_coord_join_with(&db->coord, &db->env, db->coorddir, db->pager.hs.record.db_id,
-                                 db->pager.order, &cfg->coord, journal_adoptable, db))
-        != CDB_OK)
-        return s;
+    {
+        /* Prefer a caller-set coord_work buffer; otherwise hand the coordinator
+         * the db's own embedded default buffer, which covers the common slot
+         * count with no heap (ADR-0013 C2). A larger slot count env-allocs. */
+        void *cwork = cfg->coord_work;
+        size_t cwork_size = cfg->coord_work_size;
+        if (cwork == NULL) {
+            cwork = db->coord_work_buf;
+            cwork_size = sizeof db->coord_work_buf;
+        }
+        if ((s = cdb_coord_join_work(&db->coord, &db->env, db->coorddir, db->pager.hs.record.db_id,
+                                     db->pager.order, &cfg->coord, journal_adoptable, db, cwork,
+                                     cwork_size))
+            != CDB_OK)
+            return s;
+    }
     journal_paths(db, db->coord.me.slot, db->journal_path, db->journal_tmp);
     overlay_path_of(db, db->coord.me.slot, db->overlay_path);
     cdb_pager_set_session(&db->pager, (uint16_t)db->coord.me.slot, salts_assign, salts_precommit,
@@ -2290,7 +2369,7 @@ static cdb_status tx_begin_locked(cdb_db *db, cdb_durability durability)
     db->tx_data = 0;
     db->tx_ndrops = 0;
     db->tx_nonjournaled_count = 0; /* #67: fresh non-journaled-crossing count per tx */
-    db->tx_has_revision = 0; /* F2 (#54): reset per transaction */
+    db->tx_has_revision = 0;       /* F2 (#54): reset per transaction */
     db->n_crdt_pend = 0;
     db->n_crdt_rec_pend = 0; /* #38: staged convergence records are per transaction */
     db->stage_used = 0;
@@ -2977,7 +3056,7 @@ static cdb_status check_collisions(cdb_db *db, uint64_t own_end, uint64_t my_sta
         }
         off = next;
     }
-    for (slot = 0; slot < db->coord.cfg.max_coords; slot++) {
+    for (slot = 0; slot < db->coord.hi; slot++) {
         if (slot == db->coord.me.slot)
             continue;
         if ((s = check_slot_collisions(db, slot, my_stamp, own, nown, more_at, own_end)) != CDB_OK)
@@ -3240,8 +3319,8 @@ static cdb_status tx_commit_locked(cdb_db *db)
          * normal commit path does, before flushing — otherwise a multi-record
          * replicated transaction committed via this branch would export equal
          * clocks and import would drop all but one record. */
-        if (db->peer_id != 0 && !db->in_crdt_import && (s = crdt_stamp_commit(db, counter, record_at))
-                                                            != CDB_OK) {
+        if (db->peer_id != 0 && !db->in_crdt_import
+            && (s = crdt_stamp_commit(db, counter, record_at)) != CDB_OK) {
             db->failed = 1;
             return s;
         }
@@ -3260,8 +3339,8 @@ static cdb_status tx_commit_locked(cdb_db *db)
         db->applied++;
     db->last_tx = counter;
     crdt_commit_pending(db);
-    if (db->peer_id != 0 && !db->in_crdt_import && (s = crdt_stamp_commit(db, counter, record_at))
-                                                        != CDB_OK) {
+    if (db->peer_id != 0 && !db->in_crdt_import
+        && (s = crdt_stamp_commit(db, counter, record_at)) != CDB_OK) {
         db->failed = 1;
         return s;
     }
@@ -3335,7 +3414,7 @@ cdb_status cdb_tx_abort(cdb_db *db)
     s = append_abort(db);
     db->in_tx = 0;
     db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
-    db->n_pending_triggers = 0; /* #35: aborted mutations fire no triggers */
+    db->n_pending_triggers = 0;    /* #35: aborted mutations fire no triggers */
     db_unlock(db);
     return s;
 }
@@ -5144,8 +5223,8 @@ static void crdt_rec_commit_one(cdb_db *db, const cdb_crdt_rec *rec)
 /* The effective current convergence record for (store,entry): the record staged
  * by the import call in progress, else an open transaction's staged record, else
  * the committed one, else a zeroed record seeded for class. Returns 1 on a hit. */
-static int crdt_rec_effective(const cdb_db *db, uint64_t store_id, uint64_t entry_id,
-                              uint8_t klass, cdb_crdt_rec *out)
+static int crdt_rec_effective(const cdb_db *db, uint64_t store_id, uint64_t entry_id, uint8_t klass,
+                              cdb_crdt_rec *out)
 {
     uint32_t i;
     const cdb_crdt_rec *src = NULL;
@@ -5510,8 +5589,10 @@ static cdb_status crdt_resolve(cdb_db *db, crdt_import *im, const cdb_crdt_delta
         } else if (cdb_hlc_compare(r->hlc, cur.rem_hlc) > 0) {
             cur.rem_hlc = r->hlc;
         }
-        add_seen = cur.add_hlc.physical != 0 || cur.add_hlc.logical != 0 || cur.add_hlc.peer_id != 0;
-        rem_seen = cur.rem_hlc.physical != 0 || cur.rem_hlc.logical != 0 || cur.rem_hlc.peer_id != 0;
+        add_seen =
+            cur.add_hlc.physical != 0 || cur.add_hlc.logical != 0 || cur.add_hlc.peer_id != 0;
+        rem_seen =
+            cur.rem_hlc.physical != 0 || cur.rem_hlc.logical != 0 || cur.rem_hlc.peer_id != 0;
         if (!add_seen)
             alive = 0;
         else if (!rem_seen)

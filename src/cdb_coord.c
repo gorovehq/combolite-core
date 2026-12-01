@@ -14,11 +14,13 @@
  *  4. The winner writes both halves of its slot file (taking over the
  *     counters of a dead previous owner), removes its lobby file, syncs the
  *     directory, and claims the primary role if no live coordinator has it. */
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "cdb_coord.h"
 #include "cdb_crc32c.h"
+#include "cdb_profile.h"
 
 /* "\x89CDBCRD\n" (spec 14.5.2). */
 static const uint8_t coord_magic[8] = {0x89, 0x43, 0x44, 0x42, 0x43, 0x52, 0x44, 0x0A};
@@ -51,11 +53,125 @@ static const uint8_t coord_magic[8] = {0x89, 0x43, 0x44, 0x42, 0x43, 0x52, 0x44,
      | CDB_COORD_CLOSED)
 #define LOBBY_PREFIX "join."
 #define DIR_LOCK "lock"
-#define PRIORITY_LIMIT (2u * CDB_COORD_MAX) /* priority values tried at join */
+/* Priority values tried at join: two per slot, so there is always a free one
+ * for the sized slot count (ADR-0013 C2; was a fixed 2 * 64). */
+#define PRIORITY_LIMIT(c) (2u * (c)->nslots)
+/* The slot count a config of 0 selects, by build profile (spec 17, ADR-0013). */
+#ifdef CDB_PROFILE_MCU
+#define COORD_DEFAULT_MAX 2u
+#else
+#define COORD_DEFAULT_MAX 64u
+#endif
 #define BATON_UNIT_NS                                                                           \
     1000u                             /* service window per declared unit of work (spec 5.9.8), \
                                          provisional */
 #define MAX_SHARE_NS 3600000000000ull /* the window's work share is capped at an hour */
+
+/* -------------------------------------------------------- work memory (ADR-0013 C2) */
+
+/* The once-allocated per-slot work block holds, in order and each aligned:
+ *   peers[nslots]   -- cdb_coord_peer, the live-view of every slot
+ *   held[nslots]    -- cdb_lock*, other slots' locks while holding them all
+ *   slot_bm         -- one bit per slot: a file exists, from the last listing
+ *   lost_bm         -- one bit per slot: fallback join, this slot was lost
+ *   lost_prio       -- 2*nslots + 1 bytes: fallback join, this priority was lost
+ * Every section is bounded by the slot cap (CDB_COORD_SLOTS_MAX), so the total
+ * cannot overflow size_t on any supported host. */
+struct coord_layout {
+    size_t peers;
+    size_t held;
+    size_t slot_bm;
+    size_t lost_bm;
+    size_t lost_prio;
+    size_t total;
+};
+
+#define COORD_ALIGN 8u
+static size_t coord_round_up(size_t n)
+{
+    return (n + (COORD_ALIGN - 1u)) & ~(size_t)(COORD_ALIGN - 1u);
+}
+
+static void coord_layout(unsigned nslots, struct coord_layout *L)
+{
+    size_t bm = coord_round_up(((size_t)nslots + 7u) / 8u);
+    size_t off = 0;
+    L->peers = off;
+    off += coord_round_up((size_t)nslots * sizeof(cdb_coord_peer));
+    L->held = off;
+    off += coord_round_up((size_t)nslots * sizeof(cdb_lock *));
+    L->slot_bm = off;
+    off += bm;
+    L->lost_bm = off;
+    off += bm;
+    L->lost_prio = off;
+    off += coord_round_up(2u * (size_t)nslots + 1u);
+    L->total = off;
+}
+
+size_t cdb_coord_work_size(unsigned nslots)
+{
+    struct coord_layout L;
+    if (nslots == 0)
+        nslots = 1;
+    if (nslots > CDB_COORD_SLOTS_MAX)
+        nslots = CDB_COORD_SLOTS_MAX;
+    coord_layout(nslots, &L);
+    return L.total;
+}
+
+/* Points the coordinator's slot state at the (already zeroed) work block for
+ * its sized slot count. */
+static void coord_bind_work(cdb_coord *c, void *work)
+{
+    struct coord_layout L;
+    uint8_t *base = (uint8_t *)work;
+    coord_layout(c->nslots, &L);
+    c->work = work;
+    c->peers = (cdb_coord_peer *)(void *)(base + L.peers);
+    c->held = (cdb_lock **)(void *)(base + L.held);
+    c->slot_bm = base + L.slot_bm;
+    c->lost_bm = base + L.lost_bm;
+    c->lost_prio = base + L.lost_prio;
+}
+
+/* Releases the work block only when the core env-alloc'd it. A caller-owned or
+ * db-embedded block (work_owned 0) is left intact -- its memory is the caller's,
+ * and its held-lock array must survive for a late cdb_coord_release_all to close
+ * the locks. For an env-alloc'd block the still-held other-slot locks live in it,
+ * so they are closed before the free (never orphaned). dir_lock and slot_lock
+ * live outside the block and are the caller's to release. Idempotent. */
+static void coord_free_work(cdb_coord *c)
+{
+    if (c->work == NULL || !c->work_owned)
+        return;
+    if (c->held != NULL && c->env.ops != NULL && c->env.ops->lock_close != NULL) {
+        unsigned s;
+        for (s = 0; s < c->nslots; s++)
+            if (c->held[s] != NULL) {
+                c->env.ops->lock_close(c->env.ctx, c->held[s]);
+                c->held[s] = NULL;
+            }
+    }
+    if (c->env.ops != NULL && c->env.ops->free != NULL)
+        c->env.ops->free(c->env.ctx, c->work);
+    c->work = NULL;
+    c->work_owned = 0;
+    c->peers = NULL;
+    c->held = NULL;
+    c->slot_bm = NULL;
+    c->lost_bm = NULL;
+    c->lost_prio = NULL;
+}
+
+static int bm_test(const uint8_t *bm, unsigned s)
+{
+    return (int)((unsigned)(bm[s >> 3] >> (s & 7u)) & 1u);
+}
+static void bm_set(uint8_t *bm, unsigned s)
+{
+    bm[s >> 3] |= (uint8_t)(1u << (s & 7u));
+}
 
 /* -------------------------------------------------------- encoding */
 
@@ -473,25 +589,37 @@ static void lobby_path(const cdb_coord *c, const uint8_t *session, char *out)
 /* -------------------------------------------------------- scanning */
 
 struct names {
-    unsigned max;
-    uint64_t slots; /* bit s: coord/<s> exists */
+    uint8_t *bm;  /* bit s set: coord/<s> exists; NULL while only sizing */
+    unsigned cap; /* bits in bm (the sized slot count) */
+    unsigned hi;  /* one past the highest valid slot name seen */
     char lobby[CDB_COORD_MAX_LOBBY][48];
     unsigned nlobby;
 };
 
+/* A slot name is one to five decimal digits with no leading zero, naming a
+ * slot 0..CDB_COORD_SLOTS_MAX-1 (ADR-0013 C2; was two digits, cap 64). A
+ * six-digit, leading-zero, non-digit or out-of-range name is not a slot and is
+ * ignored -- fail-closed: an untrusted on-disk listing never sizes past the cap
+ * or sets a bit out of bounds. */
 static int on_name(void *arg, const char *name)
 {
     struct names *n = (struct names *)arg;
     size_t len = strlen(name), i;
-    if (len > 0 && len <= 2) {
+    if (len >= 1 && len <= 5) {
         unsigned v = 0;
+        if (len > 1 && name[0] == '0')
+            return 0; /* no leading zero */
         for (i = 0; i < len; i++) {
             if (name[i] < '0' || name[i] > '9')
                 return 0;
             v = v * 10u + (unsigned)(name[i] - '0');
         }
-        if (v < n->max && (len == 1 || name[0] != '0'))
-            n->slots |= (uint64_t)1 << v;
+        if (v >= CDB_COORD_SLOTS_MAX)
+            return 0; /* out of range */
+        if (v + 1u > n->hi)
+            n->hi = v + 1u;
+        if (n->bm != NULL && v < n->cap)
+            bm_set(n->bm, v);
     } else if (len == sizeof LOBBY_PREFIX - 1 + 32
                && strncmp(name, LOBBY_PREFIX, sizeof LOBBY_PREFIX - 1) == 0
                && n->nlobby < CDB_COORD_MAX_LOBBY) {
@@ -539,20 +667,27 @@ static cdb_status scan(cdb_coord *c)
     int valid;
     cdb_status st;
 
+    unsigned prev_hi = c->hi, top;
     memset(&n, 0, sizeof n);
-    n.max = c->cfg.max_coords;
+    n.bm = c->slot_bm;
+    n.cap = c->nslots;
+    memset(c->slot_bm, 0, ((size_t)c->nslots + 7u) / 8u);
     if (c->env.ops->list != NULL
         && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
         return st;
+    c->hi = n.hi; /* one past the highest listed slot */
     c->live_others = 0;
     c->primary = -1;
     c->max_cts = 0;
     c->journals_others = 0;
     c->min_pin = 0;
     c->scanned_at = now;
-    for (s = 0; s < c->cfg.max_coords; s++) {
+    /* Visit every slot up to the higher of this listing's extent and the last
+     * one, so a peer that just lost its file is cleared, never left stale. */
+    top = n.hi > prev_hi ? n.hi : prev_hi;
+    for (s = 0; s < top; s++) {
         cdb_coord_peer *p = &c->peers[s];
-        if (!(n.slots & ((uint64_t)1 << s))) {
+        if (!bm_test(c->slot_bm, s)) {
             p->seen = p->live = 0;
             continue;
         }
@@ -650,7 +785,7 @@ static cdb_status settle_liveness(cdb_coord *c)
         int unsure = 0;
         if ((s = scan(c)) != CDB_OK)
             return s;
-        for (i = 0; i < c->cfg.max_coords; i++)
+        for (i = 0; i < c->hi; i++)
             if (c->peers[i].live && !c->peers[i].confirmed)
                 unsure = 1;
         if (!unsure || !c->have_mono)
@@ -702,7 +837,7 @@ static cdb_status elect(cdb_coord *c)
         brief_of(&c->me, &mine);
         if (c->primary >= 0)
             win = 0;
-        for (i = 0; i < c->cfg.max_coords && win; i++)
+        for (i = 0; i < c->hi && win; i++)
             if (c->peers[i].live && c->peers[i].b.req_kind == CDB_COORD_REQ_PRIMARY
                 && cdb_coord_beats(&c->peers[i].b, &mine))
                 win = 0;
@@ -810,7 +945,7 @@ static cdb_status join_by_lock(cdb_coord *c, cdb_coord_adoptable_fn adoptable, v
     unsigned slot, p, i;
     cdb_status s;
 
-    for (slot = 0; slot < c->cfg.max_coords; slot++) {
+    for (slot = 0; slot < c->nslots; slot++) {
         cdb_coord_rec old;
         int valid;
         slot_path(c, slot, path);
@@ -829,18 +964,18 @@ static cdb_status join_by_lock(cdb_coord *c, cdb_coord_adoptable_fn adoptable, v
             break;
         unlock(c, &c->slot_lock); /* its journal waits for one that can */
     }
-    if (slot == c->cfg.max_coords)
+    if (slot == c->nslots)
         return CDB_E_BUSY;
-    for (p = 1; p <= PRIORITY_LIMIT; p++) {
+    for (p = 1; p <= PRIORITY_LIMIT(c); p++) {
         int used = 0;
-        for (i = 0; i < c->cfg.max_coords && !used; i++)
+        for (i = 0; i < c->hi && !used; i++)
             used = i != slot && c->peers[i].live && c->peers[i].b.priority == p;
         if (!used)
             break;
     }
-    if (p > PRIORITY_LIMIT || (s = take_slot(c, slot, (uint16_t)p, NULL)) != CDB_OK) {
+    if (p > PRIORITY_LIMIT(c) || (s = take_slot(c, slot, (uint16_t)p, NULL)) != CDB_OK) {
         unlock(c, &c->slot_lock);
-        return p > PRIORITY_LIMIT ? CDB_E_BUSY : s;
+        return p > PRIORITY_LIMIT(c) ? CDB_E_BUSY : s;
     }
     return CDB_OK;
 }
@@ -881,7 +1016,7 @@ static cdb_status try_lobby(cdb_coord *c, const char *lobby, unsigned s, uint16_
         *won = 0;
         *lost_slot = 1;
     }
-    for (i = 0; i < c->cfg.max_coords; i++)
+    for (i = 0; i < c->hi; i++)
         if (c->peers[i].live && c->peers[i].b.priority == p)
             *won = 0;
     for (i = 0; i < c->nlobby; i++) {
@@ -910,11 +1045,50 @@ static void make_session(cdb_coord *c)
     }
 }
 
+/* Lists coord/ once (no slot files read) to learn the highest slot already on
+ * disk, sizes the slot count to max(config, that + 1) capped at the cap, and
+ * allocates (or validates the caller's) work block for it, binding the slot
+ * state into it. Fail-closed on a missing/too-small caller buffer with no env
+ * alloc hook: CDB_E_OUT_OF_BUDGET, nothing created (ADR-0013 C2 D1). */
+static cdb_status coord_size_and_alloc(cdb_coord *c, void *work, size_t work_size)
+{
+    struct names n;
+    unsigned nslots;
+    size_t need;
+    cdb_status st;
+
+    memset(&n, 0, sizeof n);
+    n.bm = NULL; /* sizing only: track hi, set no bits */
+    if (c->env.ops->list != NULL
+        && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
+        return st;
+    nslots = c->cfg.max_coords > n.hi ? c->cfg.max_coords : n.hi;
+    if (nslots == 0)
+        nslots = 1;
+    if (nslots > CDB_COORD_SLOTS_MAX)
+        nslots = CDB_COORD_SLOTS_MAX;
+    c->nslots = nslots;
+    need = cdb_coord_work_size(nslots);
+    if (work != NULL && work_size >= need) {
+        c->work_owned = 0; /* caller-owned (or db-embedded): never freed by the core */
+    } else if (c->env.ops->alloc != NULL && c->env.ops->free != NULL) {
+        work = c->env.ops->alloc(c->env.ctx, need); /* host fallback / buffer too small */
+        if (work == NULL)
+            return CDB_E_OUT_OF_BUDGET;
+        c->work_owned = 1;
+    } else {
+        return CDB_E_OUT_OF_BUDGET; /* mcu / no alloc hook: a big-enough buffer is required */
+    }
+    memset(work, 0, need);
+    coord_bind_work(c, work);
+    return CDB_OK;
+}
+
 cdb_status cdb_coord_join(cdb_coord *c, const cdb_env *env, const char *dir,
                           const uint8_t db_id[16], cdb_byte_order order,
                           const cdb_coord_config *cfg)
 {
-    return cdb_coord_join_with(c, env, dir, db_id, order, cfg, NULL, NULL);
+    return cdb_coord_join_work(c, env, dir, db_id, order, cfg, NULL, NULL, NULL, 0);
 }
 
 cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir,
@@ -922,9 +1096,15 @@ cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir
                                const cdb_coord_config *cfg, cdb_coord_adoptable_fn adoptable,
                                void *arg)
 {
+    return cdb_coord_join_work(c, env, dir, db_id, order, cfg, adoptable, arg, NULL, 0);
+}
+
+cdb_status cdb_coord_join_work(cdb_coord *c, const cdb_env *env, const char *dir,
+                               const uint8_t db_id[16], cdb_byte_order order,
+                               const cdb_coord_config *cfg, cdb_coord_adoptable_fn adoptable,
+                               void *arg, void *work, size_t work_size)
+{
     char lobby[CDB_COORD_PATH], parent[CDB_COORD_PATH];
-    uint64_t lost_slots = 0;
-    uint8_t lost_prio[PRIORITY_LIMIT + 1u];
     int64_t probe, wall;
     unsigned attempt;
     const char *slash;
@@ -935,8 +1115,10 @@ cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir
     c->env = *env;
     if (cfg != NULL)
         c->cfg = *cfg;
-    if (c->cfg.max_coords == 0 || c->cfg.max_coords > CDB_COORD_MAX)
-        c->cfg.max_coords = CDB_COORD_MAX;
+    if (c->cfg.max_coords == 0)
+        c->cfg.max_coords = COORD_DEFAULT_MAX;
+    if (c->cfg.max_coords > CDB_COORD_SLOTS_MAX)
+        c->cfg.max_coords = CDB_COORD_SLOTS_MAX;
     if (c->cfg.beat_ns <= 0)
         c->cfg.beat_ns = DEFAULT_BEAT_NS;
     if (c->cfg.dead_after == 0)
@@ -969,47 +1151,63 @@ cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir
     }
     if (c->use_locks && (s = lock_dir_shared(c, parent)) != CDB_OK)
         return s;
+    /* Size the slot count and allocate/validate the once-only work block before
+     * any scan touches the per-slot state (ADR-0013 C2). */
+    if ((s = coord_size_and_alloc(c, work, work_size)) != CDB_OK) {
+        unlock(c, &c->dir_lock);
+        return s;
+    }
     if ((s = settle_liveness(c)) != CDB_OK) {
         unlock(c, &c->dir_lock);
+        coord_free_work(c);
         return s;
     }
     if (c->use_locks) {
         s = join_by_lock(c, adoptable, arg);
         unlock(c, &c->dir_lock); /* the slot's lock now keeps the directory */
-        if (s != CDB_OK)
+        if (s != CDB_OK) {
+            coord_free_work(c);
             return s;
+        }
         c->joined_at = c->last_beat = mono_now(c);
         s = elect(c);
         c->commit_ready = (c->live_others == 0);
         return s;
     }
 
-    memset(lost_prio, 0, sizeof lost_prio);
-    for (attempt = 0; attempt < 2u * CDB_COORD_MAX + 4u; attempt++) {
+    memset(c->lost_bm, 0, ((size_t)c->nslots + 7u) / 8u);
+    memset(c->lost_prio, 0, 2u * (size_t)c->nslots + 1u);
+    for (attempt = 0; attempt < 2u * c->nslots + 4u; attempt++) {
         unsigned slot, p;
         int won, lost_slot;
-        for (slot = 0; slot < c->cfg.max_coords; slot++)
-            if (!c->peers[slot].live && !(lost_slots & ((uint64_t)1 << slot)))
+        for (slot = 0; slot < c->nslots; slot++)
+            if (!c->peers[slot].live && !bm_test(c->lost_bm, slot))
                 break;
-        if (slot == c->cfg.max_coords)
+        if (slot == c->nslots) {
+            coord_free_work(c);
             return CDB_E_BUSY;
-        for (p = 1; p <= PRIORITY_LIMIT; p++) {
+        }
+        for (p = 1; p <= PRIORITY_LIMIT(c); p++) {
             unsigned i;
-            int used = lost_prio[p];
-            for (i = 0; i < c->cfg.max_coords && !used; i++)
+            int used = c->lost_prio[p];
+            for (i = 0; i < c->hi && !used; i++)
                 used = c->peers[i].live && c->peers[i].b.priority == p;
             if (!used)
                 break;
         }
-        if (p > PRIORITY_LIMIT)
+        if (p > PRIORITY_LIMIT(c)) {
+            coord_free_work(c);
             return CDB_E_BUSY;
+        }
         if ((s = try_lobby(c, lobby, slot, (uint16_t)p, &won, &lost_slot)) != CDB_OK) {
             (void)env->ops->remove(env->ctx, lobby);
+            coord_free_work(c);
             return s;
         }
         if (won) {
             if ((s = take_slot(c, slot, (uint16_t)p, lobby)) != CDB_OK) {
                 (void)env->ops->remove(env->ctx, lobby);
+                coord_free_work(c);
                 return s;
             }
             c->joined_at = c->last_beat = mono_now(c);
@@ -1019,10 +1217,11 @@ cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir
         }
         (void)env->ops->remove(env->ctx, lobby);
         if (lost_slot)
-            lost_slots |= (uint64_t)1 << slot;
+            bm_set(c->lost_bm, slot);
         else
-            lost_prio[p] = 1;
+            c->lost_prio[p] = 1;
     }
+    coord_free_work(c);
     return CDB_E_BUSY;
 }
 
@@ -1042,6 +1241,7 @@ static cdb_status check_still_mine(cdb_coord *c, int64_t now)
         cdb_storage_close(&c->st);
         c->joined = 0;
         c->lost = 1;
+        coord_free_work(c); /* the slot is gone; release the per-slot block */
         return CDB_E_BUSY;
     }
     return CDB_OK;
@@ -1094,14 +1294,26 @@ static cdb_status others_want(cdb_coord *c, int *want)
 {
     char path[CDB_COORD_PATH];
     cdb_coord_rec r;
+    struct names n;
+    uint8_t lbm[(CDB_COORD_SLOTS_MAX + 7u) / 8u]; /* local file set; the engine's is left alone */
     unsigned s;
     int valid, held;
     cdb_status st;
 
+    /* The responder never scans, so it lists the slots for itself into a local
+     * bitmap -- it must see a slot that joined since the engine's last scan
+     * (handover), without the 0..cap open storm (ADR-0013 C2). */
     *want = 0;
-    for (s = 0; s < c->cfg.max_coords && !*want; s++) {
-        if (s == c->me.slot)
-            continue;
+    memset(&n, 0, sizeof n);
+    n.bm = lbm;
+    n.cap = c->nslots;
+    memset(lbm, 0, ((size_t)c->nslots + 7u) / 8u);
+    if (c->env.ops->list != NULL
+        && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
+        return st;
+    for (s = 0; s < n.hi && !*want; s++) {
+        if (s == c->me.slot || !bm_test(lbm, s))
+            continue; /* read only slots that have a file -- no open storm */
         slot_path(c, s, path);
         if ((st = read_file(c, path, 2, &r, &valid)) != CDB_OK)
             return st;
@@ -1255,7 +1467,7 @@ static cdb_status baton_try_body(cdb_coord *c, uint64_t x_total, int *granted)
         return s;
     now = mono_now(c);
     brief_of(&c->me, &mine);
-    for (i = 0; i < c->cfg.max_coords; i++) {
+    for (i = 0; i < c->hi; i++) {
         const cdb_coord_peer *p = &c->peers[i];
         if (holds(c, p, now))
             return CDB_OK;
@@ -1280,7 +1492,7 @@ static cdb_status baton_try_body(cdb_coord *c, uint64_t x_total, int *granted)
         if ((s = scan(c)) != CDB_OK)
             return s;
         lost = c->max_cts > c->me.cts;
-        for (i = 0; i < c->cfg.max_coords && !lost; i++) {
+        for (i = 0; i < c->hi && !lost; i++) {
             const cdb_coord_peer *p = &c->peers[i];
             lost = p->live && p->b.issued != 0 && p->b.cts == c->me.cts
                    && cdb_coord_beats(&p->b, &mine);
@@ -1316,7 +1528,7 @@ cdb_status cdb_coord_baton_try(cdb_coord *c, uint64_t x_total, int *granted)
 static int holder_outlasts(const cdb_coord *c, uint64_t deadline_us)
 {
     unsigned i;
-    for (i = 0; i < c->cfg.max_coords; i++) {
+    for (i = 0; i < c->hi; i++) {
         const cdb_coord_brief *b = &c->peers[i].b;
         if (!c->peers[i].live || b->issued == 0 || b->status_op == CDB_COORD_OP_IDLE
             || b->estimate_ms == CDB_COORD_ESTIMATE_UNKNOWN
@@ -1341,7 +1553,7 @@ static cdb_status baton_take_body(cdb_coord *c, uint64_t x_total, int *granted)
             return s;
         if (cap <= 0) {
             cap = window_ns(c, 0);
-            for (i = 0; i < c->cfg.max_coords; i++)
+            for (i = 0; i < c->hi; i++)
                 if (c->peers[i].live && c->peers[i].b.issued != 0
                     && window_ns(c, c->peers[i].b.x_total) > cap)
                     cap = window_ns(c, c->peers[i].b.x_total);
@@ -1400,7 +1612,7 @@ int cdb_coord_baton_held(const cdb_coord *c)
 int cdb_coord_baton_wanted(const cdb_coord *c)
 {
     unsigned i;
-    for (i = 0; i < c->cfg.max_coords; i++)
+    for (i = 0; i < c->hi; i++)
         if (c->peers[i].live && c->peers[i].b.issued == 0
             && (c->peers[i].b.req_kind == CDB_COORD_REQ_BATON
                 || c->peers[i].b.req_kind == CDB_COORD_REQ_RECONCILE))
@@ -1672,9 +1884,9 @@ static cdb_status claim_range_body(cdb_coord *c, uint64_t store, uint64_t floor,
                     cand = c->me.ranges[i].start_id + c->me.ranges[i].count;
                     moved = 1;
                 }
-            for (sl = 0; sl < c->cfg.max_coords; sl++) {
-                if (sl == c->me.slot)
-                    continue;
+            for (sl = 0; sl < c->hi; sl++) {
+                if (sl == c->me.slot || !bm_test(c->slot_bm, sl))
+                    continue; /* only listed slots hold ranges -- no open storm */
                 if ((st = cdb_coord_read_slot(c, sl, &r, &valid)) != CDB_OK)
                     return st;
                 if (!valid)
@@ -1726,9 +1938,9 @@ static cdb_status claim_range_body(cdb_coord *c, uint64_t store, uint64_t floor,
         }
 
         lost = 0;
-        for (sl = 0; sl < c->cfg.max_coords; sl++) {
-            if (sl == c->me.slot)
-                continue;
+        for (sl = 0; sl < c->hi; sl++) {
+            if (sl == c->me.slot || !bm_test(c->slot_bm, sl))
+                continue; /* only listed slots hold ranges -- no open storm */
             if ((st = cdb_coord_read_slot(c, sl, &r, &valid)) != CDB_OK) {
                 memcpy(c->me.ranges, saved, sizeof saved);
                 c->me.nranges = saved_n;
@@ -1833,11 +2045,49 @@ cdb_status cdb_coord_read_slot(cdb_coord *c, unsigned s, cdb_coord_rec *r, int *
     return read_file(c, path, 2, r, valid);
 }
 
+const cdb_coord_peer *cdb_coord_peer_at(const cdb_coord *c, unsigned s)
+{
+    if (c->peers == NULL || s >= c->nslots)
+        return NULL;
+    return &c->peers[s];
+}
+
+unsigned cdb_coord_primary_slot(const cdb_coord *c)
+{
+    (void)c; /* C2: no election yet (ADR-0013 C3) */
+    return CDB_COORD_NO_PRIMARY;
+}
+
+int cdb_coord_slot_listed(const cdb_coord *c, unsigned s)
+{
+    if (c->slot_bm == NULL || s >= c->nslots)
+        return 0;
+    return bm_test(c->slot_bm, s);
+}
+
+cdb_status cdb_coord_relist(cdb_coord *c)
+{
+    struct names n;
+    cdb_status st;
+    if (c->slot_bm == NULL)
+        return CDB_E_STATE;
+    memset(&n, 0, sizeof n);
+    n.bm = c->slot_bm;
+    n.cap = c->nslots;
+    memset(c->slot_bm, 0, ((size_t)c->nslots + 7u) / 8u);
+    if (c->env.ops->list != NULL
+        && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
+        return st;
+    c->hi = n.hi;
+    return CDB_OK;
+}
+
 static void release_all_body(cdb_coord *c)
 {
     unsigned s;
-    for (s = 0; s < CDB_COORD_MAX; s++)
-        unlock(c, &c->held[s]);
+    if (c->held != NULL)
+        for (s = 0; s < c->nslots; s++)
+            unlock(c, &c->held[s]);
     unlock(c, &c->dir_lock);
     c->holding_all = 0;
 }
@@ -1871,15 +2121,18 @@ static cdb_status hold_all_body(cdb_coord *c, int dir, int *all)
             return st;
     }
     memset(&n, 0, sizeof n);
-    n.max = c->cfg.max_coords;
+    n.bm = c->slot_bm;
+    n.cap = c->nslots;
+    memset(c->slot_bm, 0, ((size_t)c->nslots + 7u) / 8u);
     if (c->env.ops->list != NULL
         && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK) {
         release_all_body(c);
         return st;
     }
-    for (s = 0; s < c->cfg.max_coords; s++) {
-        if (s == c->me.slot || !(n.slots & ((uint64_t)1 << s)) || c->held[s] != NULL)
-            continue;
+    c->hi = n.hi;
+    for (s = 0; s < c->hi; s++) {
+        if (s == c->me.slot || !bm_test(c->slot_bm, s) || c->held[s] != NULL)
+            continue; /* lock only slots that have a file -- no open storm */
         slot_path(c, s, path);
         st = c->env.ops->lock_open(c->env.ctx, path, 1, &c->held[s]);
         if (st != CDB_OK) {
@@ -1896,7 +2149,7 @@ static cdb_status remove_slot_body(cdb_coord *c, unsigned s)
 {
     char path[CDB_COORD_PATH];
     cdb_status st;
-    if (s >= c->cfg.max_coords || (c->joined && s == c->me.slot) || !c->holding_all
+    if (s >= c->nslots || (c->joined && s == c->me.slot) || !c->holding_all
         || (c->use_locks && c->held[s] == NULL))
         return CDB_E_STATE;
     slot_path(c, s, path);
@@ -1914,10 +2167,13 @@ static cdb_status leave_body(cdb_coord *c)
         return CDB_OK;
     c->joined = 0;
     cdb_storage_close(&c->st);
-    if ((s = c->env.ops->remove(c->env.ctx, c->path)) != CDB_OK && s != CDB_E_NOT_FOUND)
-        return s;
-    s = c->env.ops->sync_dir(c->env.ctx, c->dir);
+    s = c->env.ops->remove(c->env.ctx, c->path);
+    if (s == CDB_E_NOT_FOUND)
+        s = CDB_OK;
+    if (s == CDB_OK)
+        s = c->env.ops->sync_dir(c->env.ctx, c->dir);
     unlock(c, &c->slot_lock);
+    coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
     return s;
 }
 
@@ -1939,6 +2195,7 @@ static cdb_status close_pending_body(cdb_coord *c)
     c->joined = 0;
     cdb_storage_close(&c->st);
     unlock(c, &c->slot_lock);
+    coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
     return CDB_OK;
 }
 
@@ -1963,6 +2220,7 @@ static void abandon_body(cdb_coord *c)
         unlock(c, &c->slot_lock);
         release_all_body(c);
     }
+    coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
 }
 
 /* -------------------------------------------------------- locked entry points */
