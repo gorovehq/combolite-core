@@ -46,4 +46,5 @@ Use the template below; number sequentially (`NNNN-kebab-title.md`). Status is o
 | [0008](0008-zoned-file-variable-page-sizes.md) | Zoned file — true per-store / variable page sizes (C1 resolution + C2 allocator + C3 per-store API) | Accepted |
 | [0009](0009-order-preserving-keys-and-collation.md) | Order-preserving keys for composite types (decimal/array/object/vector) and collation | Accepted |
 | [0010](0010-async-multithreaded-serving-layer.md) | Async, multithreaded serving layer above the embeddable core (sibling module; JEV-enforced) | Accepted |
-| [0011](0011-opaque-public-facade.md) | Opaque public facade (heap-backed) for consumers that can heap; white-box core stays private | Accepted |
+| [0011](0011-opaque-public-facade.md) | Opaque public facade (heap-backed) for consumers that can heap; white-box core stays private | Superseded by 0012 |
+| [0012](0012-dual-build-core-and-direct-consumption.md) | Dual-build core (embeddable default + concurrent flagged) + direct src consumption; supersedes 0010 boundary & 0011 facade | Accepted |

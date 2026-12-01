@@ -8,6 +8,12 @@ Accepted (design pass; no code yet). Sets the concurrency direction for the proj
 greenfield: provide an async, multithreaded surface **where possible** without weakening the embeddable core
 or taking on avoidable dependencies, and make the key invariants **enforceable by JEV gates**.
 
+> **Amended by [ADR-0012](0012-dual-build-core-and-direct-consumption.md) (2026-12-01):** the hard "core
+> never links threads" boundary is relaxed to a **dual build** — the embeddable profile (default) keeps
+> this guarantee; a flagged concurrent profile MAY use threads/heap in-core. The serving layer and its
+> gates below remain; gate 4 is re-scoped to the embeddable build, and consumers now include the core's
+> `src/` headers directly (no facade).
+
 **Owner decisions (2026-12-01):**
 - **Home — a NEW sibling module/repo** (`combolite-serve`) that depends on `combolite-core`. The core stays
   embeddable, single-threaded, no-heap-in-core, and **never links threads/async**, so the microcontroller-safe

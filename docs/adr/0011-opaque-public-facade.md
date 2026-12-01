@@ -4,6 +4,11 @@ Date: 2026-12-01
 
 ## Status
 
+**Superseded by [ADR-0012](0012-dual-build-core-and-direct-consumption.md) (2026-12-01).** The owner
+chose direct `src/` consumption + a dual-build core instead of a facade, so the facade is **not built**.
+This record is kept for the decision history; the context below still describes why the core's session
+API is internal.
+
 Accepted (design pass). Unblocks the async serving layer (ADR-0010): it needs to open core sessions,
 but the session API (`cdb_db_open`, `src/cdb_db.h`) is **internal and white-box** — the caller
 configures the pager and sizes every buffer, and `cdb_db_config` + `struct cdb_db` embed nine internal
