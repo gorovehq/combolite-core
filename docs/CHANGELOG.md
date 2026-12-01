@@ -13,6 +13,27 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Order-preserving index keys for ARRAY and OBJECT — composite columns are now
+  indexable (#65; ADR-0009 slice S2 of 4).** `cdb_key_array` / `cdb_key_object`
+  (new ranks `CDB_KEY_RANK_ARRAY` 0x68, `CDB_KEY_RANK_OBJECT` 0x70) build
+  lexicographic, **self-delimiting** keys: a composite is a rank byte, then each
+  element / `(field, value)` pair emitted as its own rank-tagged sub-key, then a
+  `0x00` end marker. Since `0x00` sorts below every rank byte, the marker is a
+  universal terminator — a prefix array/object sorts before any composite that
+  extends it, and element boundaries are unambiguous (`[[1],2]` and `[[1,2]]`
+  never collide). **Object keys are canonical by the value format** (field IDs are
+  stored strictly increasing), so two objects with the same contents key
+  byte-identical. Bounded depth (`CDB_KEY_MAX_DEPTH` 16 → `CDB_E_DEPTH`),
+  fail-closed on over-long (`CDB_E_BUFFER_TOO_SMALL`) or a non-indexable leaf (a
+  VECTOR element, until S3 → `CDB_E_INVALID_ARG`), with **no partial key** left on
+  failure. ARRAY/OBJECT admitted in the table `indexable()` + `key_part()`;
+  `cdb_key_compare`, the index node format and the B-tree are **unchanged**. Proof:
+  `tests/test_key_array_object_S2.c` — array/object order-preserving + prefix
+  (red→green: dropping the end marker makes `[[1],2]`/`[[1,2]]` collide), nested
+  ordering, byte-identical equal objects, mixed-type elements by rank, fail-closed
+  (over-deep/over-long/VECTOR-leaf/wrong-type), compare-still-memcmp. VECTOR
+  equality key (S3) and collation (S4) follow.
+
 - **Order-preserving index key for DECIMAL — decimal columns are now indexable
   (#65; ADR-0009 slice S1 of 4).** A DECIMAL could not be indexed (`add_index`
   failed `CDB_E_INVALID_ARG`) because two decimals of different scale aren't
