@@ -5,14 +5,16 @@
  * object that extends it; elements order element-wise by the key's type rank
  * then value; nested composites order correctly within a bounded depth; and the
  * encoder fails closed (CDB_E_DEPTH over-deep, CDB_E_BUFFER_TOO_SMALL over-long,
- * CDB_E_INVALID_ARG on a non-indexable leaf such as a VECTOR). Object field
+ * CDB_E_INVALID_ARG on a non-indexable leaf such as a blob reference -- a VECTOR
+ * element now keys via its equality sub-key, slice S3). Object field
  * order is canonical by the value format (field IDs strictly increasing), so two
  * objects with the same contents share one key by construction.
  *
  * cdb_key_compare, the index node format and the B-tree are unchanged; a
  * composite key is just more rank-tagged, memcmp-orderable bytes.
  *
- * S3 (vector equality key) and S4 (collation) are deferred. */
+ * S3 (vector equality key) landed (see test_key_vector_S3.c); S4 (collation) is
+ * deferred. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
@@ -257,13 +259,20 @@ static void test_fail_closed(void)
         TEST_ASSERT_EQUAL_INT(CDB_E_BUFFER_TOO_SMALL, cdb_key_array(&k, &val, ORDER));
     }
 
-    /* Non-indexable leaf: an array containing a VECTOR (not indexable until S3). */
+    /* Non-indexable leaf: an array containing a blob reference. A VECTOR element
+     * now keys via its equality sub-key (slice S3; see test_key_vector_S3.c), so
+     * a blob ref -- the only type still non-indexable -- is the fail-closed leaf
+     * here. */
     {
         cdb_value_writer w;
-        float f[1] = {1.0f};
+        cdb_blob_ref ref;
+        memset(&ref, 0, sizeof ref);
+        ref.total_len = 4;
+        ref.first_page = 7;
+        ref.page_count = 1;
         cdb_value_writer_init(&w, c.v, sizeof c.v, ORDER, CDB_DECIMAL_COMPACT);
         cdb_value_begin_array(&w);
-        cdb_value_write_vector(&w, CDB_VEC_F32, 1, (const uint8_t *)f);
+        cdb_value_write_blob_ref(&w, &ref);
         cdb_value_end_array(&w);
         TEST_ASSERT_EQUAL_INT(CDB_OK, w.error);
         c.vn = cdb_value_writer_len(&w);

@@ -13,6 +13,24 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Equality index key for VECTOR — vector columns are now indexable (#65;
+  ADR-0009 slice S3 of 4).** A vector has no meaningful total order, so
+  `cdb_key_vector` (new `CDB_KEY_RANK_VECTOR` 0x78) builds a canonical-bytes
+  **equality** key — rank + element-type tag + dims (8-byte BE) + the canonical
+  element data — for exact-match / uniqueness / dedup, with **no range or
+  similarity semantics** (nearest-neighbour stays with the vector/ANN index).
+  Equal vectors key byte-identical; a vector never collides with one of a
+  different element type or dims that shares data bytes, because `(elem, dims)` is
+  tagged into the key. A VECTOR also keys inside an ARRAY/OBJECT (composing with
+  S2). Fail-closed (unknown element type, dims/data-length mismatch, over-long →
+  `CDB_E_INVALID_ARG` / `CDB_E_BUFFER_TOO_SMALL`, overflow-guarded, no partial
+  key). VECTOR admitted in the table `indexable()` + `key_part()`; **`BLOB_REF`
+  remains the one non-indexable type**. `cdb_key_compare`, the index node format
+  and the B-tree are **unchanged**. Proof: `tests/test_key_vector_S3.c` — equal
+  vectors byte-identical, element change distinct, same-bytes different-type/dims
+  distinct (red→green: dropping the `(elem,dims)` tag collides F32/I8), nested
+  vector in an array, fail-closed. Collation (S4) completes ADR-0009.
+
 - **Order-preserving index keys for ARRAY and OBJECT — composite columns are now
   indexable (#65; ADR-0009 slice S2 of 4).** `cdb_key_array` / `cdb_key_object`
   (new ranks `CDB_KEY_RANK_ARRAY` 0x68, `CDB_KEY_RANK_OBJECT` 0x70) build

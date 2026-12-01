@@ -79,10 +79,13 @@ static int type_ok(int type)
 /* Index keys exist for these (cdb_key.h). DECIMAL gained an order-preserving,
  * scale-normalised key in ADR-0009 slice S1 (cdb_key_decimal). ARRAY and
  * OBJECT gained order-preserving, canonical, escaped composite keys in slice S2
- * (cdb_key_array / cdb_key_object), so both are now indexable. VECTOR is still
- * deliberately not indexable (#40 FR5, deferred to ADR-0009 slice S3): it has
- * no order-preserving byte-key form yet, so a B-tree over it could not range or
- * compare correctly. Attempting to index such a column returns
+ * (cdb_key_array / cdb_key_object), so both are now indexable. VECTOR gained a
+ * canonical-bytes EQUALITY key in slice S3 (cdb_key_vector): it supports exact
+ * match / uniqueness / dedup only -- a vector has no meaningful total order, so
+ * its key is NOT a range or similarity key (use the vector/ANN index for
+ * nearest-neighbour). BLOB_REF (an opaque large-value reference) and any
+ * unknown tag remain the only non-indexable types: the default:0 branch is
+ * reached only by them. Attempting to index a non-indexable column returns
  * CDB_E_INVALID_ARG (add_index), not silent wrong ordering. */
 static int indexable(int type)
 {
@@ -97,7 +100,8 @@ static int indexable(int type)
     case CDB_TYPE_STRING:
     case CDB_TYPE_BINARY:
     case CDB_TYPE_ARRAY:
-    case CDB_TYPE_OBJECT: return 1;
+    case CDB_TYPE_OBJECT:
+    case CDB_TYPE_VECTOR: return 1;
     default: return 0;
     }
 }
@@ -547,6 +551,7 @@ static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found, c
     case CDB_TYPE_BINARY: return cdb_key_binary(kb, v->payload, v->payload_len);
     case CDB_TYPE_ARRAY: return cdb_key_array(kb, v, order);
     case CDB_TYPE_OBJECT: return cdb_key_object(kb, v, order);
+    case CDB_TYPE_VECTOR: return cdb_key_vector(kb, v);
     default: return CDB_E_CORRUPT;
     }
 }

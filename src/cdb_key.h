@@ -42,6 +42,23 @@
 #define CDB_KEY_RANK_ARRAY 0x68u
 #define CDB_KEY_RANK_OBJECT 0x70u
 
+/* Vector EQUALITY rank (ADR-0009 slice S3). Placed after OBJECT (0x70), so a
+ * vector column sorts after all scalars and composites; no existing rank is
+ * renumbered. A vector has NO meaningful total order, so this is an
+ * exact-match / uniqueness / dedup key ONLY -- NOT a range or similarity key.
+ * The key is the rank byte, the 1-byte element-type tag (cdb_vector_elem), the
+ * 8-byte big-endian dims, then the canonical element DATA bytes verbatim. Two
+ * vectors that are EQUAL (same elem, same dims, same canonical data -- which
+ * already collapses +0.0/-0.0 and every NaN to one form at the value layer)
+ * produce BYTE-IDENTICAL keys; any difference in elem, dims, or a single
+ * element byte produces a different key. The (elem, dims) tag is mandatory so a
+ * vector never collides with a different-element-type-or-dims vector that
+ * happens to share data bytes. The memcmp order of two DISTINCT vectors is
+ * arbitrary-but-stable (their canonical-byte order), and MUST NOT be read as
+ * similarity: a vector range scan is meaningless -- use the vector/ANN index
+ * for nearest-neighbour. Language-aware collation (slice S4) is deferred. */
+#define CDB_KEY_RANK_VECTOR 0x78u
+
 /* Recursion cap when building a composite key. Stricter than
  * CDB_VALUE_MAX_DEPTH (32) so key building fails closed earlier than value
  * decoding, keeping the C stack bounded on a microcontroller. Over-deep
@@ -89,9 +106,10 @@ cdb_status cdb_key_ref(cdb_key_builder *k, uint64_t store_id, uint64_t entry_id)
  * that extends it. Nested arrays/objects recurse within CDB_KEY_MAX_DEPTH.
  * Fails closed with no partial key: CDB_E_DEPTH (over-deep), CDB_E_INVALID_ARG
  * (wrong-typed argument, malformed value, or a non-indexable leaf such as a
- * VECTOR element -- indexable until ADR-0009 S3), CDB_E_BUFFER_TOO_SMALL
- * (over-long, which the table gate maps to CDB_E_OVERFLOW). The error is
- * sticky, so a sequence can be checked once through k->error. */
+ * blob reference -- a VECTOR element now keys via its equality sub-key, slice
+ * S3), CDB_E_BUFFER_TOO_SMALL (over-long, which the table gate maps to
+ * CDB_E_OVERFLOW). The error is sticky, so a sequence can be checked once
+ * through k->error. */
 cdb_status cdb_key_array(cdb_key_builder *k, const cdb_value *array, cdb_byte_order order);
 /* As cdb_key_array for an OBJECT value (ADR-0009 slice S2). Fields are emitted
  * in ascending field-ID order (the canonical stored order), each as a
@@ -100,6 +118,30 @@ cdb_status cdb_key_array(cdb_key_builder *k, const cdb_value *array, cdb_byte_or
  * contents in different declared order therefore key byte-identical. Same
  * fail-closed contract as cdb_key_array. */
 cdb_status cdb_key_object(cdb_key_builder *k, const cdb_value *object, cdb_byte_order order);
+/* EQUALITY key for a VECTOR value (ADR-0009 slice S3). Emits CDB_KEY_RANK_VECTOR,
+ * the 1-byte element-type tag, the 8-byte big-endian dims, then the canonical
+ * element data bytes copied verbatim from vec->as.vector.data (already canonical
+ * at the value layer -- F32 canonical on write, F16/BF16 via
+ * cdb_value_half_canonical, BINARY zero-filled, I8 raw -- so this never
+ * re-canonicalises). Two EQUAL vectors (same elem, dims, canonical data) key
+ * BYTE-IDENTICALLY; any difference in elem, dims, or one element byte keys
+ * differently; the (elem, dims) tag prevents a cross-type/dims collision between
+ * vectors that share data bytes.
+ *
+ * This is an exact-match / unique / dedup key ONLY. It gives the B-tree a
+ * correct equality key; the relative memcmp order of two DIFFERENT vectors is
+ * arbitrary-but-stable (canonical-byte order) and is NOT similarity -- a vector
+ * range scan is meaningless, so use the vector/ANN index for nearest-neighbour.
+ * cdb_key_compare, the index node format and the B-tree are unchanged. S4
+ * (collation) is deferred.
+ *
+ * Fails closed with NO partial key: CDB_E_INVALID_ARG (wrong-typed argument,
+ * unknown element type, or a dims/data-length mismatch -- the length is
+ * re-derived with overflow-checked arithmetic and must equal the stored
+ * data_len), CDB_E_BUFFER_TOO_SMALL (over-long, which the table gate maps to
+ * CDB_E_OVERFLOW). The error is sticky, so a sequence can be checked once
+ * through k->error. */
+cdb_status cdb_key_vector(cdb_key_builder *k, const cdb_value *vec);
 /* Raw big-endian 64-bit suffix, used to make non-unique index keys unique by
  * appending the entry ID (spec 14.8.3). */
 cdb_status cdb_key_u64(cdb_key_builder *k, uint64_t v);

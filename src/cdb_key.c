@@ -307,6 +307,84 @@ static cdb_status put_byte(cdb_key_builder *k, uint8_t b)
     return s;
 }
 
+/* Bits per vector element for the equality key (ADR-0009 slice S3), mirroring
+ * the value layer's vector_elem_size_bits. 0 marks an unknown element type, so
+ * put_vector can fail closed rather than emit a key of an undefined width. */
+static size_t vector_elem_bits(cdb_vector_elem elem)
+{
+    switch (elem) {
+    case CDB_VEC_F32: return 32;
+    case CDB_VEC_F16:
+    case CDB_VEC_BF16: return 16;
+    case CDB_VEC_I8: return 8;
+    case CDB_VEC_BINARY: return 1;
+    }
+    return 0;
+}
+
+/* Bytes the canonical data of `dims` elements of `elem` occupies, re-derived
+ * here (not trusted from the value layer -- defence in depth at the key
+ * boundary) with overflow-checked arithmetic (CWE-190). Returns 0 for an
+ * unknown element type, an empty vector (dims == 0), or a byte length that
+ * would overflow size_t; put_vector treats every 0 result as malformed and
+ * fails closed. */
+static size_t vector_data_bytes(cdb_vector_elem elem, uint64_t dims)
+{
+    size_t bits = vector_elem_bits(elem);
+    if (bits == 0 || dims == 0)
+        return 0;
+    if (bits == 1)
+        return dims > (uint64_t)SIZE_MAX - 7u ? 0 : (size_t)((dims + 7u) / 8u);
+    if (dims > (uint64_t)(SIZE_MAX / (bits / 8u)))
+        return 0;
+    return (size_t)dims * (bits / 8u);
+}
+
+/* VECTOR equality leaf (ADR-0009 slice S3): the single source of the vector key
+ * for both cdb_key_vector and a VECTOR nested in an ARRAY/OBJECT (encode_value).
+ * Emits CDB_KEY_RANK_VECTOR, the 1-byte element-type tag, the 8-byte big-endian
+ * dims, then the canonical element data copied verbatim -- the (elem, dims) tag
+ * makes two different-type/dims vectors with the same data bytes key
+ * differently, and the verbatim canonical data makes two EQUAL vectors key
+ * byte-identically (the value layer already collapsed +0.0/-0.0 and every NaN).
+ *
+ * This is an exact-match / unique / dedup key only; the memcmp order of two
+ * distinct vectors is arbitrary-but-stable, NOT similarity (header + ADR).
+ *
+ * Fails closed with no partial key: an unknown element type or a dims that does
+ * not re-derive (overflow-checked) to the stored data_len (or a NULL data
+ * pointer) is CDB_E_INVALID_ARG; put_rank reserves the whole key up front, so an
+ * over-long vector is CDB_E_BUFFER_TOO_SMALL with nothing written. The data is
+ * already canonical, so it is never re-canonicalised here. */
+static cdb_status put_vector(cdb_key_builder *k, const cdb_value *v)
+{
+    cdb_vector_elem elem = v->as.vector.elem;
+    uint64_t dims = v->as.vector.dims;
+    size_t data_len = v->as.vector.data_len;
+    size_t expect;
+    cdb_status s;
+
+    if (k->error != CDB_OK)
+        return k->error;
+    if (vector_elem_bits(elem) == 0)
+        return k->error = CDB_E_INVALID_ARG;
+    expect = vector_data_bytes(elem, dims);
+    if (expect == 0 || expect != data_len || v->as.vector.data == NULL)
+        return k->error = CDB_E_INVALID_ARG;
+    /* The reserved length is rank(1, via put_rank) + elem(1) + dims(8) + data.
+     * Guard the addition so a near-SIZE_MAX data_len cannot wrap the reserve
+     * into a small value that room() would wrongly accept. */
+    if (data_len > SIZE_MAX - 9u)
+        return k->error = CDB_E_BUFFER_TOO_SMALL;
+    if ((s = put_rank(k, CDB_KEY_RANK_VECTOR, 1u + 8u + data_len)) != CDB_OK)
+        return s;
+    k->buf[k->len++] = (uint8_t)elem;
+    put_u64(k, dims);
+    memcpy(k->buf + k->len, v->as.vector.data, data_len);
+    k->len += data_len;
+    return CDB_OK;
+}
+
 /* Composite key encoding (ADR-0009 slice S2). A single recursive dispatcher is
  * the one source of element/field encoding, shared by cdb_key_array,
  * cdb_key_object and every nested level, so scalar handling cannot diverge
@@ -322,11 +400,14 @@ static cdb_status put_byte(cdb_key_builder *k, uint8_t b)
  * objects with the same contents key byte-identical regardless of declared
  * order.
  *
+ * A VECTOR element keys via its equality sub-key (put_vector, slice S3); the
+ * only non-indexable leaves left are a blob ref and an unknown variable tag.
+ *
  * Fails closed with no usable partial key: the depth guard at each container
- * entry returns CDB_E_DEPTH; a non-indexable leaf (VECTOR, blob ref, unknown
- * tag) or a malformed/un-iterable value sets CDB_E_INVALID_ARG; an over-long
- * key sets CDB_E_BUFFER_TOO_SMALL through room(). Every error is sticky, so once
- * one is set every later call no-ops and the caller discards the key. */
+ * entry returns CDB_E_DEPTH; a non-indexable leaf (blob ref, unknown tag) or a
+ * malformed/un-iterable value sets CDB_E_INVALID_ARG; an over-long key sets
+ * CDB_E_BUFFER_TOO_SMALL through room(). Every error is sticky, so once one is
+ * set every later call no-ops and the caller discards the key. */
 static cdb_status encode_value(cdb_key_builder *k, const cdb_value *v, cdb_byte_order order,
                                unsigned depth)
 {
@@ -346,6 +427,7 @@ static cdb_status encode_value(cdb_key_builder *k, const cdb_value *v, cdb_byte_
     case CDB_TYPE_REF: return cdb_key_ref(k, v->as.ref.store_id, v->as.ref.entry_id);
     case CDB_TYPE_STRING: return cdb_key_string(k, (const char *)v->payload, v->payload_len);
     case CDB_TYPE_BINARY: return cdb_key_binary(k, v->payload, v->payload_len);
+    case CDB_TYPE_VECTOR: return put_vector(k, v);
     case CDB_TYPE_ARRAY: {
         cdb_value_iter it;
         cdb_value item;
@@ -394,8 +476,9 @@ static cdb_status encode_value(cdb_key_builder *k, const cdb_value *v, cdb_byte_
         return put_byte(k, 0x00u);
     }
     default:
-        /* VECTOR (until ADR-0009 S3), blob ref, or an unknown variable tag: no
-         * order-preserving leaf key, rejected the same as the scalar gate. */
+        /* A blob ref or an unknown variable tag: no indexable leaf key,
+         * rejected the same as the scalar gate. VECTOR is handled above (slice
+         * S3), so this no longer rejects it. */
         return k->error = CDB_E_INVALID_ARG;
     }
 }
@@ -431,6 +514,24 @@ cdb_status cdb_key_object(cdb_key_builder *k, const cdb_value *object, cdb_byte_
     s = encode_value(k, object, order, 0u);
     if (s != CDB_OK)
         k->len = start; /* no partial key on failure (header contract) */
+    return s;
+}
+
+cdb_status cdb_key_vector(cdb_key_builder *k, const cdb_value *vec)
+{
+    size_t start;
+    cdb_status s;
+    if (k->error != CDB_OK)
+        return k->error;
+    if (vec == NULL || vec->type != CDB_TYPE_VECTOR)
+        return k->error = CDB_E_INVALID_ARG;
+    /* put_vector reserves the whole key before writing, so a failure never
+     * leaves a partial key; roll k->len back anyway to mirror cdb_key_array/
+     * cdb_key_object and honour the header's no-partial-key contract. */
+    start = k->len;
+    s = put_vector(k, vec);
+    if (s != CDB_OK)
+        k->len = start;
     return s;
 }
 
