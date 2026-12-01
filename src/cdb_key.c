@@ -286,6 +286,25 @@ cdb_status cdb_key_binary(cdb_key_builder *k, const void *data, size_t len)
     return put_escaped(k, CDB_KEY_RANK_BINARY, (const uint8_t *)data, len);
 }
 
+/* COLLATED string (ADR-0009 slice S4): key the application's collation sort key
+ * ("active key", spec 6.2) byte-wise under CDB_KEY_RANK_COLLATED. Reusing
+ * put_escaped verbatim gives the same self-delimiting, prefix-safe, 00-escaping,
+ * fail-closed-on-over-long discipline as cdb_key_string -- only the rank byte
+ * (0x54, its own ordered domain) differs, so the memcmp order of two collated
+ * keys is the byte order of the application's sort keys, NOT raw UTF-8. The
+ * sort key defines the order; the core never interprets a locale (no ICU
+ * dependency). The display string is keyed nowhere -- it lives at the value
+ * layer and is returned on read. A NULL sort key with a nonzero length is
+ * CDB_E_INVALID_ARG (mirroring cdb_key_string); the value layer additionally
+ * requires a non-empty sort key. The built-in default collation (S5) is
+ * deferred. */
+cdb_status cdb_key_collated(cdb_key_builder *k, const uint8_t *sortkey, size_t len)
+{
+    if (sortkey == NULL && len)
+        return k->error = CDB_E_INVALID_ARG;
+    return put_escaped(k, CDB_KEY_RANK_COLLATED, sortkey, len);
+}
+
 cdb_status cdb_key_ref(cdb_key_builder *k, uint64_t store_id, uint64_t entry_id)
 {
     cdb_status s = put_rank(k, CDB_KEY_RANK_REF, 16);

@@ -13,6 +13,26 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **String collation via application active keys — completes the index-key family
+  (#65; ADR-0009 slice S4 of 4).** String keys were raw-UTF-8 byte order only.
+  This adds the "active keys" mechanism (spec 6.2): a new value kind
+  `CDB_TYPE_COLLATED_STRING` carries an application-supplied **collation sort key**
+  (computed by the app's own ICU/CLDR) plus a human-readable **display** string.
+  `cdb_key_collated` (new `CDB_KEY_RANK_COLLATED` 0x54) keys the sort-key bytes
+  byte-wise, so the index orders by the app's collation — which can differ from,
+  even invert, raw UTF-8 order (`"a" < "Z"` when the sort key says so) — while a
+  read returns the display string. **Zero collation code / no ICU in the
+  embeddable core** — the core only stores and `memcmp`-compares the sort key.
+  Equal sort keys key identically (collation equivalence); the active key is
+  required (fail-closed on a missing/over-long key, no partial key). Admitted in
+  the table `indexable()` + `key_part()`; `BLOB_REF` stays the one non-indexable
+  type; `cdb_key_compare`, the index node format and the B-tree are **unchanged**.
+  Proof: `tests/test_key_collation_S4.c` — collation order follows the sort key and
+  inverts raw UTF-8 (red→green), equal sort keys key identically, prefix/0x00
+  self-delimiting, display round-trips, fail-closed. A built-in default collation
+  (feature-flagged) is a deferred S5. **This completes ADR-0009** — every value
+  type now has an index key except the opaque `BLOB_REF`.
+
 - **Equality index key for VECTOR — vector columns are now indexable (#65;
   ADR-0009 slice S3 of 4).** A vector has no meaningful total order, so
   `cdb_key_vector` (new `CDB_KEY_RANK_VECTOR` 0x78) builds a canonical-bytes
