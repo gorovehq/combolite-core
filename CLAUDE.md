@@ -56,13 +56,15 @@ async/dependency/TSan gates. Each is tracked as an issue and dogfooded in throug
 
 ## Architecture
 
-- **Embeddable core (this repo):** C99, no-heap-in-core, caller-owned buffers, bounded, microcontroller-
-  safe, single-writer baton + lock-free read-mostly resolution, multi-session commit via the write-set
-  ring + coordinator (ADR-0004/0008). The core **stays embeddable and never links threads**; core-level
-  concurrency is deferred, stakeholder-approval-gated.
+- **Dual-build core (this repo, ADR-0012):** C99, white-box, caller-owned buffers, single-writer baton +
+  lock-free read-mostly resolution, multi-session commit via the write-set ring + coordinator
+  (ADR-0004/0008). Two profiles behind `CDB_CONCURRENT`: **OFF (default) = embeddable** — no-heap-in-core,
+  bounded, microcontroller-safe (the Efficiency floor, gate-enforced); **ON = concurrent** — MAY use
+  heap/threads in-core (parallel readers, background jobs; single-writer now, MVCC multi-writer
+  adoptable). The "no malloc/threads in core" gate runs on the embeddable (default) build.
 - **Async serving layer (sibling module `combolite-serve`, ADR-0010):** thread-pool + non-blocking API +
-  async I/O runtime over the core; single-writer + concurrent snapshot readers now, MVCC multi-writer
-  adoptable; stdlib-only primitives.
+  async I/O runtime; consumes the core by including its `src/` headers directly (ADR-0012, no facade);
+  stdlib-only primitives.
 - **Data model:** relational / document / vector / graph / time-series / blob. Index keys for every
   value type (ADR-0009: scalars, decimal, array/object, vector-equality, collated strings) except the
   opaque blob reference.
