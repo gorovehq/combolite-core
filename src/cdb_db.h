@@ -242,6 +242,17 @@ typedef struct cdb_db_config {
      * existing callers are unaffected. Appended last to preserve the offsets of
      * every field before it for bindings that mirror them. */
     uint32_t doc_compress;
+    /* Coordinator per-slot work memory (ADR-0013 C2, spec 5.9, 17.4). When
+     * coord_work is non-NULL and at least cdb_coord_work_size(nslots) bytes for
+     * the slot count sized at open, it is used as-is for the coordinator's
+     * dynamic slot state and the core never frees it. Otherwise (NULL, too
+     * small, or unset -- the common case) the open uses the db's own embedded
+     * default buffer when it fits, else, on the host profile, env-allocs the
+     * block (freed at close); the mcu/no-alloc profile with no big-enough buffer
+     * fails CDB_E_OUT_OF_BUDGET. Appended last, after doc_compress, so every
+     * prior field keeps its offset for bindings that mirror them. */
+    void *coord_work;
+    size_t coord_work_size;
 } cdb_db_config;
 
 /* Mirrors of vector collections on the environment's accelerator (spec
@@ -447,6 +458,13 @@ typedef struct cdb_tx_mark {
  * trigger (#35). Captures only matching-store mutations; overflow fails closed. */
 #define CDB_DB_MAX_PENDING_TRIGGERS 256u
 
+/* Bytes of coordinator per-slot work memory embedded in cdb_db (ADR-0013 C2).
+ * At least cdb_coord_work_size(64) -- the host profile default slot count -- so
+ * the common case needs no heap; a larger sized slot count env-allocs instead.
+ * cdb_db_open asserts this covers the default at open; raise it if the per-slot
+ * record grows. */
+#define CDB_DB_COORD_WORK_EMBED 16384u
+
 /* An open database. All fields are internal to the engine. */
 typedef struct cdb_db {
     cdb_env env;
@@ -458,6 +476,12 @@ typedef struct cdb_db {
     char journal_tmp[CDB_DB_PATH_MAX];  /* the same with .new, used while rotating */
     char coorddir[CDB_DB_PATH_MAX];     /* <base>.cdbwork/coord */
     cdb_coord coord;                    /* this process's coordinator (spec 5) */
+    /* Default per-slot coordinator work memory (ADR-0013 C2): caller memory
+     * embedded in the db, used when the config gives no buffer and the sized
+     * slot count fits (the common case: up to the profile default), so the
+     * coordinator needs no heap. A larger slot count env-allocs instead. Sized
+     * for CDB_COORD_SLOTS_MAX's host default (64) with margin. */
+    uint8_t coord_work_buf[CDB_DB_COORD_WORK_EMBED];
     cdb_storage archive_st;
     cdb_storage journal_st;
     cdb_pager pager;

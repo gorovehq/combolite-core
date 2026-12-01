@@ -40,22 +40,37 @@
 #include "combolite/cdb_env.h"
 #include "cdb_endian.h"
 
-#define CDB_COORD_HALF 512u       /* bytes per slot half (spec 14.5.2) */
-#define CDB_COORD_MAX 64u         /* most coordinators this build tracks */
-#define CDB_COORD_MAX_RANGES 14u  /* held entry-ID ranges per slot (ADR-0013 C1):
-                                   * 14 * 24 = 336 bytes fills [160,496) exactly */
-#define CDB_COORD_ID_BLOCK 1024u  /* entry IDs a caller claims per block (spec 5.9.3):
-                                   * the db-side claim granularity, coalesced into
-                                   * ranges on disk (ADR-0013 C1) */
-#define CDB_COORD_MAX_BLOCKS 21u  /* in-memory held-block slots a db process tracks
-                                   * (cdb_db id_ranges cap, spec 5.9.3); the on-disk
-                                   * held-ID set is ranges (CDB_COORD_MAX_RANGES) */
-#define CDB_COORD_MAX_LOBBY 16u   /* lobby files looked at per scan */
-#define CDB_COORD_DIR 172u       /* longest coord/ folder path, with its zero */
-#define CDB_COORD_PATH 220u      /* the folder plus "/" and the longest name */
-/* #42 FR4.8 DEFER: CDB_COORD_MAX is compile-fixed at 64 — the slot count is not
- * dynamic. Step-6 dynamic slots + primary election (coord/primary) are future
- * work (README Provisioned 2, docs/dev/plan-step6-coord-primary.md). */
+#define CDB_COORD_HALF 512u /* bytes per slot half (spec 14.5.2) */
+/* Most coordinators any build tracks (ADR-0013 C2): the slot name is at most
+ * five decimal digits with no leading zero, and the sentinel 65535 / 65534
+ * are reserved, so a valid slot index is 0..65533 and the count is bounded by
+ * this. The per-slot state (peers, held locks, scan bitmap, join scratch) is
+ * allocated once from caller-owned or host env-alloc'd work memory, sized by
+ * cdb_coord_work_size, so no build pays for the cap it does not use. */
+#define CDB_COORD_SLOTS_MAX 65534u
+/* cdb_coord_primary_slot's "no primary" sentinel (ADR-0013 C2): no election
+ * runs until C3, so the published primary slot is always this. 65535 is above
+ * every valid slot (0..65533) and never a real slot. */
+#define CDB_COORD_NO_PRIMARY 0xFFFFu
+#define CDB_COORD_MAX_RANGES                            \
+    14u /* held entry-ID ranges per slot (ADR-0013 C1): \
+         * 14 * 24 = 336 bytes fills [160,496) exactly */
+#define CDB_COORD_ID_BLOCK                                     \
+    1024u /* entry IDs a caller claims per block (spec 5.9.3): \
+           * the db-side claim granularity, coalesced into     \
+           * ranges on disk (ADR-0013 C1) */
+#define CDB_COORD_MAX_BLOCKS                                                       \
+    21u                         /* in-memory held-block slots a db process tracks  \
+                                 * (cdb_db id_ranges cap, spec 5.9.3); the on-disk \
+                                 * held-ID set is ranges (CDB_COORD_MAX_RANGES) */
+#define CDB_COORD_MAX_LOBBY 16u /* lobby files looked at per scan */
+#define CDB_COORD_DIR 172u      /* longest coord/ folder path, with its zero */
+#define CDB_COORD_PATH 220u     /* the folder plus "/" and the longest name */
+/* ADR-0013 C2: the slot count is dynamic (was compile-fixed at 64). It is sized
+ * once at join to max(config max_coords-or-default, highest-slot-with-a-file + 1),
+ * capped at CDB_COORD_SLOTS_MAX, and never changes while the coordinator is in
+ * use (spec 5.2). The Step-6 primary election (coord/primary) remains future
+ * work (C3); primary_lock below is a reserved field, unused until then. */
 
 /* Roles (offset 12). */
 #define CDB_COORD_FREE 0u
@@ -151,7 +166,10 @@ cdb_status cdb_coord_decode(const uint8_t *in, cdb_byte_order order, cdb_coord_r
 /* Timing and capacity. Zero fields take the provisional defaults of spec
  * 5.9.6; they move to the device-class table once measured. */
 typedef struct cdb_coord_config {
-    unsigned max_coords;   /* 0: 64; at most CDB_COORD_MAX */
+    unsigned max_coords;   /* 0: the profile default (host 64, mcu 2); capped at
+                            * CDB_COORD_SLOTS_MAX. The actual slot count is at
+                            * least this and grows to cover any higher slot that
+                            * already has a file on disk (ADR-0013 C2). */
     int64_t beat_ns;       /* heartbeat interval; 0: 1 s */
     unsigned dead_after;   /* heartbeat intervals before a coordinator is dead; 0: 3 */
     int64_t settle_ns;     /* settle interval (spec 5.5); 0: 2 ms */
@@ -210,7 +228,19 @@ typedef struct cdb_coord {
     int64_t offset;    /* primary clock = monotonic clock + offset */
     int64_t last_beat; /* monotonic time of the last heartbeat written */
     int64_t joined_at;
-    cdb_coord_peer peers[CDB_COORD_MAX];
+    /* Dynamic slot state (ADR-0013 C2). nslots is the sized capacity, fixed
+     * once at join (spec 5.2); hi is one past the highest slot that had a file
+     * at the last listing (0 when none), so slot loops run to hi, never to the
+     * cap. peers and held point into the once-allocated work block, as do the
+     * scan bitmap and the fallback join scratch. */
+    unsigned nslots;       /* sized slot count; 1..CDB_COORD_SLOTS_MAX */
+    unsigned hi;           /* one past the highest listed slot */
+    void *work;            /* the per-slot work block (cdb_coord_work_size bytes) */
+    int work_owned;        /* the core env-alloc'd work and must free it at leave */
+    cdb_coord_peer *peers; /* [nslots], in the work block */
+    uint8_t *slot_bm;      /* [bits nslots]: slot s has a file, from the last scan */
+    uint8_t *lost_bm;      /* [bits nslots]: fallback join -- slots already lost */
+    uint8_t *lost_prio;    /* [2*nslots + 1]: fallback join -- priorities already lost */
     cdb_coord_lobby lobby[CDB_COORD_MAX_LOBBY];
     unsigned nlobby;
     unsigned live_others;     /* other live coordinators at the last scan */
@@ -224,11 +254,12 @@ typedef struct cdb_coord {
     int use_locks;            /* the environment has the lock hook (spec 5.8) */
     cdb_lock *slot_lock;      /* this slot's lock, held for the session */
     cdb_lock *dir_lock; /* coord/lock: shared while joining, exclusive to remove the directory */
-    cdb_lock *held[CDB_COORD_MAX]; /* other slots' locks, while holding them all */
-    int holding_all;               /* cdb_coord_hold_all succeeded and is not released */
-    cdb_mutex *mx;                 /* shared with the responder; NULL without one */
-    int64_t wrote_at;              /* monotonic time of the last record written, by either thread */
-    int lost;                      /* the responder found the slot taken over (fallback) */
+    cdb_lock *primary_lock; /* coord/primary's lock (ADR-0013 C3); reserved, unused in C2 */
+    cdb_lock **held;        /* [nslots] other slots' locks, in the work block */
+    int holding_all;        /* cdb_coord_hold_all succeeded and is not released */
+    cdb_mutex *mx;          /* shared with the responder; NULL without one */
+    int64_t wrote_at;       /* monotonic time of the last record written, by either thread */
+    int lost;               /* the responder found the slot taken over (fallback) */
 } cdb_coord;
 
 /* What cdb_coord_status_begin replaced, for cdb_coord_status_end. */
@@ -257,11 +288,46 @@ cdb_status cdb_coord_join(cdb_coord *c, const cdb_env *env, const char *dir,
 typedef int (*cdb_coord_adoptable_fn)(void *arg, unsigned s);
 
 /* cdb_coord_join, but with the lock hook a slot whose journal this process
- * cannot adopt is passed over for the next one. */
+ * cannot adopt is passed over for the next one. The per-slot work block is
+ * env-alloc'd (host) when the environment has the alloc hook. */
 cdb_status cdb_coord_join_with(cdb_coord *c, const cdb_env *env, const char *dir,
                                const uint8_t db_id[16], cdb_byte_order order,
                                const cdb_coord_config *cfg, cdb_coord_adoptable_fn adoptable,
                                void *arg);
+
+/* cdb_coord_join_with, but with a preferred work buffer for the per-slot state
+ * (ADR-0013 C2 D1). work of work_size bytes is used as-is (never freed by the
+ * core) when it is at least cdb_coord_work_size(nslots) for the slot count sized
+ * at join. Otherwise -- NULL, or too small -- the host env-allocs the block
+ * (freed at leave); with no env alloc hook (mcu) and no big-enough buffer, the
+ * join returns CDB_E_OUT_OF_BUDGET before anything is created (fail-closed). */
+cdb_status cdb_coord_join_work(cdb_coord *c, const cdb_env *env, const char *dir,
+                               const uint8_t db_id[16], cdb_byte_order order,
+                               const cdb_coord_config *cfg, cdb_coord_adoptable_fn adoptable,
+                               void *arg, void *work, size_t work_size);
+
+/* The bytes the per-slot work block needs for nslots slots (ADR-0013 C2): the
+ * peer array, the held-lock array, the scan bitmap and the fallback join
+ * scratch, laid out once. Monotonic in nslots and overflow-safe to the cap. */
+size_t cdb_coord_work_size(unsigned nslots);
+
+/* The peer record for slot s (tests), or NULL when s is at or above the sized
+ * slot count. Read-only; the slot state is lock-free read-mostly. */
+const cdb_coord_peer *cdb_coord_peer_at(const cdb_coord *c, unsigned s);
+
+/* The published primary slot. In C2 no election runs, so this is always
+ * CDB_COORD_NO_PRIMARY; C3 fills it from coord/primary without changing the
+ * signature. */
+unsigned cdb_coord_primary_slot(const cdb_coord *c);
+
+/* Refreshes which slots have a file (the scan bitmap) and hi, by listing the
+ * coord/ folder without reading the slot files (ADR-0013 C2): cheap company to
+ * a merge that must open only listed slots, never 0..cap. */
+cdb_status cdb_coord_relist(cdb_coord *c);
+
+/* Nonzero if slot s had a file at the last listing/scan; 0 when s is at or
+ * above the sized slot count. */
+int cdb_coord_slot_listed(const cdb_coord *c, unsigned s);
 
 /* Writes a heartbeat if one is due (force: now), refreshes what is known
  * about the others, and elects a new primary if the old one died.

@@ -13,6 +13,17 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Dynamic coordinator slots — ADR-0013 slice C2 (#67).** The 64-slot compile-fixed coordinator
+  (`CDB_COORD_MAX`) becomes dynamic up to `CDB_COORD_SLOTS_MAX` (65,534): per-slot state (peers, held
+  ranges, slot bitmap) moves into a work block allocated once when the count is known. Work memory is
+  caller-owned via new `cdb_db_config` fields `coord_work` / `coord_work_size` (appended) sized by
+  `cdb_coord_work_size(nslots)`; the host env-allocs (or uses an embedded default buffer) when none is
+  given, while an mcu / no-alloc build fails closed `CDB_E_OUT_OF_BUDGET` on a missing or too-small
+  buffer. The scan keeps a bitmap and parses 1–5-digit slot names; loops run to the highest listed slot
+  (`hi`) so no 0..65,534 open storm; `merge_journals` uses journal-only cursors. `max_coords` 0 = profile
+  default (host 64, mcu 2). New accessors `cdb_coord_work_size` / `cdb_coord_peer_at` /
+  `cdb_coord_primary_slot`. (Primary election — C3 — not yet wired.)
+
 - **Coordinator held-ID ranges — ADR-0013 slice C1 (#67).** The coordinator slot record's fixed
   21-block held-entry-ID structure (21×1024 = 21,504-ID per-tx ceiling) is replaced by a bounded array
   of 14 `(store, start_id, count)` ranges in the 512-byte slot half, behind a `CDB_FEATURE_COORD_RANGES`
