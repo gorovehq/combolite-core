@@ -124,11 +124,13 @@ static cdb_coord_rec sample(void)
     r.issued = 880;
     r.clock = 999;
     r.pinned = 17;
-    r.nblocks = 2;
-    r.blocks[0].store = 5;
-    r.blocks[0].first = 1024;
-    r.blocks[1].store = 6;
-    r.blocks[1].first = 2048;
+    r.nranges = 2;
+    r.ranges[0].store = 5;
+    r.ranges[0].start_id = 1024;
+    r.ranges[0].count = 1024;
+    r.ranges[1].store = 6;
+    r.ranges[1].start_id = 2048;
+    r.ranges[1].count = 512;
     r.status_op = CDB_COORD_OP_RECONCILE;
     r.estimate_ms = 6400;
     r.status_start = 870;
@@ -177,12 +179,12 @@ static void test_record_rejects(void)
     TEST_ASSERT_EQUAL_INT(CDB_E_MALFORMED, cdb_coord_decode(h, CDB_ORDER_LITTLE, &back));
 
     cdb_coord_encode(&r, CDB_ORDER_LITTLE, h);
-    h[160 + 16 * 2] = 1; /* past the last held block */
+    h[160 + 24 * 2] = 1; /* past the last held range */
     reseal(h);
     TEST_ASSERT_EQUAL_INT(CDB_E_MALFORMED, cdb_coord_decode(h, CDB_ORDER_LITTLE, &back));
 
     cdb_coord_encode(&r, CDB_ORDER_LITTLE, h);
-    h[152] = CDB_COORD_MAX_BLOCKS + 1u;
+    h[152] = CDB_COORD_MAX_RANGES + 1u;
     reseal(h);
     TEST_ASSERT_EQUAL_INT(CDB_E_MALFORMED, cdb_coord_decode(h, CDB_ORDER_LITTLE, &back));
 
@@ -1371,10 +1373,10 @@ static void test_id_block_claims(void)
     TEST_ASSERT_EQUAL_UINT64(1, first); /* another store's blocks do not overlap */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_claim_block(&c1, 5, 1, &first));
     TEST_ASSERT_EQUAL_UINT64(1 + 2 * CDB_COORD_ID_BLOCK, first);
-    TEST_ASSERT_EQUAL_UINT(2, c1.me.nblocks);
+    TEST_ASSERT_EQUAL_UINT(2, c1.me.nranges);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_drop_block(&c1, 5, 1));
-    TEST_ASSERT_EQUAL_UINT(1, c1.me.nblocks);
-    TEST_ASSERT_EQUAL_UINT64(1 + 2 * CDB_COORD_ID_BLOCK, c1.me.blocks[0].first);
+    TEST_ASSERT_EQUAL_UINT(1, c1.me.nranges);
+    TEST_ASSERT_EQUAL_UINT64(1 + 2 * CDB_COORD_ID_BLOCK, c1.me.ranges[0].start_id);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&c2));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&c1));
 }
@@ -1405,12 +1407,12 @@ static void test_id_blocks_across_processes(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&p1.db));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_store(&p1.db.catalog, store, &info));
     TEST_ASSERT_EQUAL_UINT64(1 + 2 * CDB_COORD_ID_BLOCK, info.next_entry_id);
-    TEST_ASSERT_EQUAL_UINT(0, p1.db.coord.me.nblocks);
+    TEST_ASSERT_EQUAL_UINT(0, p1.db.coord.me.nranges);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_peek_entry(&p1.db, store, &n1, &id));
     TEST_ASSERT_EQUAL_UINT64(2, id); /* the rest of the block, from memory */
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_tick(&p2.db)); /* rebases onto the new floor */
-    TEST_ASSERT_EQUAL_UINT(0, p2.db.coord.me.nblocks);
+    TEST_ASSERT_EQUAL_UINT(0, p2.db.coord.me.nranges);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_peek_entry(&p2.db, store, &n2, &id));
     TEST_ASSERT_EQUAL_UINT64(2 + CDB_COORD_ID_BLOCK, id);
 

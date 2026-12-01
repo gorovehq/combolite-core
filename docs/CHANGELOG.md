@@ -13,6 +13,14 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Coordinator held-ID ranges — ADR-0013 slice C1 (#67).** The coordinator slot record's fixed
+  21-block held-entry-ID structure (21×1024 = 21,504-ID per-tx ceiling) is replaced by a bounded array
+  of 14 `(store, start_id, count)` ranges in the 512-byte slot half, behind a `CDB_FEATURE_COORD_RANGES`
+  incompat gate. Canonical form (ascending, non-overlapping, maximally coalesced, count≥1) is enforced on
+  decode; claim coalesces adjacent runs, release splits ≤2; CRC32C@508 + double-half torn-write keep it
+  crash-consistent and fail-closed (CDB_E_CORRUPT/MALFORMED). New bound: 14 non-adjacent spans × up to
+  2⁶⁴−1 IDs each. (C2 dynamic slots + C3 election follow.)
+
 - **Performance-regression gate — slice 2 (#113).** Extends the Speed-tenet work-metric gate to two
   more critical paths: the cdb_index B+tree range scan (`index_scan_nodes`, `index_scan_cmps`) and the
   cdb_pager commit path (`commit_node_flushes`, `commit_page_seals`) — eight deterministic work metrics

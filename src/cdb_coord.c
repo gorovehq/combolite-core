@@ -23,7 +23,22 @@
 /* "\x89CDBCRD\n" (spec 14.5.2). */
 static const uint8_t coord_magic[8] = {0x89, 0x43, 0x44, 0x42, 0x43, 0x52, 0x44, 0x0A};
 
-#define COORD_EPOCH 2u             /* lock liveness and status (spec 14.5.2) */
+#define COORD_EPOCH 3u /* held-ID ranges (ADR-0013 C1; was 2: blocks) */
+
+/* Held-ID range array on-disk layout (ADR-0013 C1, spec 14.5.2). nranges is one
+ * byte at COORD_NRANGES_OFF; then nranges entries of COORD_RANGE_STRIDE bytes
+ * each from COORD_RANGES_OFF, every entry three u64s at the field offsets below.
+ * CDB_COORD_MAX_RANGES * COORD_RANGE_STRIDE == COORD_RANGES_END - COORD_RANGES_OFF
+ * (14 * 24 == 336) fills [COORD_RANGES_OFF, COORD_RANGES_END) exactly, and
+ * COORD_RANGES_END is also the status_start field -- named once so the two
+ * meanings (end of ranges, start of status) stay in lockstep by construction. */
+#define COORD_NRANGES_OFF 152u     /* the nranges byte */
+#define COORD_RANGES_OFF 160u      /* first range entry */
+#define COORD_RANGE_STRIDE 24u     /* bytes per range entry (three u64s) */
+#define COORD_RANGE_STORE_OFF 0u   /* entry field: store id */
+#define COORD_RANGE_START_OFF 8u   /* entry field: first held entry id */
+#define COORD_RANGE_COUNT_OFF 16u  /* entry field: consecutive ids held */
+#define COORD_RANGES_END 496u      /* just past the last range; also status_start */
 #define DEFAULT_BEAT_NS 1000000000 /* spec 5.9.6, provisional */
 #define DEFAULT_DEAD_AFTER 3u
 #define DEFAULT_SETTLE_NS 2000000
@@ -73,12 +88,14 @@ void cdb_coord_encode(const cdb_coord_rec *r, cdb_byte_order order, uint8_t *h)
     cdb_store_u64(h + 128, r->issued, order);
     cdb_store_u64(h + 136, r->clock, order);
     cdb_store_u64(h + 144, r->pinned, order);
-    h[152] = r->nblocks;
-    for (i = 0; i < r->nblocks && i < CDB_COORD_MAX_BLOCKS; i++) {
-        cdb_store_u64(h + 160 + 16u * i, r->blocks[i].store, order);
-        cdb_store_u64(h + 168 + 16u * i, r->blocks[i].first, order);
+    h[COORD_NRANGES_OFF] = r->nranges;
+    for (i = 0; i < r->nranges && i < CDB_COORD_MAX_RANGES; i++) {
+        uint8_t *e = h + COORD_RANGES_OFF + COORD_RANGE_STRIDE * i;
+        cdb_store_u64(e + COORD_RANGE_STORE_OFF, r->ranges[i].store, order);
+        cdb_store_u64(e + COORD_RANGE_START_OFF, r->ranges[i].start_id, order);
+        cdb_store_u64(e + COORD_RANGE_COUNT_OFF, r->ranges[i].count, order);
     }
-    cdb_store_u64(h + 496, r->status_start, order);
+    cdb_store_u64(h + COORD_RANGES_END, r->status_start, order);
     cdb_store_u32(h + 508, cdb_crc32c(h, 508), order);
 }
 
@@ -88,6 +105,46 @@ static int zero(const uint8_t *h, unsigned from, unsigned to)
     for (; from < to; from++)
         if (h[from])
             return 0;
+    return 1;
+}
+
+/* A held-ID range is id-valid when count >= 1 and its last ID start_id +
+ * (count - 1) does not overflow u64 (overflow-safe). */
+static int range_id_valid(const struct cdb_coord_range *r)
+{
+    return r->count >= 1u && r->count - 1u <= UINT64_MAX - r->start_id;
+}
+
+/* The canonical invariant (ADR-0013 C1, INV): nranges <= max, every count >= 1
+ * and non-overflowing, entries strictly ascending by (store, start_id),
+ * non-overlapping, and maximally coalesced (no same-store adjacent pair). A
+ * non-canonical array is not a valid persisted state: decode rejects it so no
+ * claim/release ever acts on untrusted/forged/torn input. */
+static int ranges_canonical(const cdb_coord_rec *r)
+{
+    unsigned i;
+    if (r->nranges > CDB_COORD_MAX_RANGES)
+        return 0;
+    for (i = 0; i < r->nranges; i++) {
+        if (!range_id_valid(&r->ranges[i]))
+            return 0;
+        if (i > 0) {
+            const struct cdb_coord_range *a = &r->ranges[i - 1];
+            const struct cdb_coord_range *b = &r->ranges[i];
+            if (a->store > b->store)
+                return 0; /* not sorted by store */
+            if (a->store == b->store) {
+                uint64_t gap;
+                if (a->start_id >= b->start_id)
+                    return 0; /* not strictly ascending within a store */
+                gap = b->start_id - a->start_id;
+                if (a->count > gap)
+                    return 0; /* overlap */
+                if (a->count == gap)
+                    return 0; /* adjacent, must be one coalesced range */
+            }
+        }
+    }
     return 1;
 }
 
@@ -123,17 +180,23 @@ cdb_status cdb_coord_decode(const uint8_t *h, cdb_byte_order order, cdb_coord_re
     r->issued = cdb_load_u64(h + 128, order);
     r->clock = cdb_load_u64(h + 136, order);
     r->pinned = cdb_load_u64(h + 144, order);
-    r->nblocks = h[152];
-    r->status_start = cdb_load_u64(h + 496, order);
+    r->nranges = h[COORD_NRANGES_OFF];
+    r->status_start = cdb_load_u64(h + COORD_RANGES_END, order);
     if (r->role > CDB_COORD_PRIMARY || (r->flags & ~KNOWN_FLAGS)
-        || r->req_kind > CDB_COORD_REQ_RECONCILE || r->nblocks > CDB_COORD_MAX_BLOCKS)
+        || r->req_kind > CDB_COORD_REQ_RECONCILE || r->nranges > CDB_COORD_MAX_RANGES)
         return CDB_E_MALFORMED;
-    if (!zero(h, 153, 160) || !zero(h, 160 + 16u * r->nblocks, 496) || !zero(h, 504, 508))
+    if (!zero(h, COORD_NRANGES_OFF + 1u, COORD_RANGES_OFF)
+        || !zero(h, COORD_RANGES_OFF + COORD_RANGE_STRIDE * r->nranges, COORD_RANGES_END)
+        || !zero(h, 504, 508))
         return CDB_E_MALFORMED;
-    for (i = 0; i < r->nblocks; i++) {
-        r->blocks[i].store = cdb_load_u64(h + 160 + 16u * i, order);
-        r->blocks[i].first = cdb_load_u64(h + 168 + 16u * i, order);
+    for (i = 0; i < r->nranges; i++) {
+        const uint8_t *e = h + COORD_RANGES_OFF + COORD_RANGE_STRIDE * i;
+        r->ranges[i].store = cdb_load_u64(e + COORD_RANGE_STORE_OFF, order);
+        r->ranges[i].start_id = cdb_load_u64(e + COORD_RANGE_START_OFF, order);
+        r->ranges[i].count = cdb_load_u64(e + COORD_RANGE_COUNT_OFF, order);
     }
+    if (!ranges_canonical(r))
+        return CDB_E_MALFORMED;
     return CDB_OK;
 }
 
@@ -679,8 +742,8 @@ static cdb_status take_slot(cdb_coord *c, unsigned s, uint16_t priority, const c
         c->me.tx_hwm = old.tx_hwm;
         c->me.cts = old.cts; /* its last baton; a dead session's baton is not held */
         c->me.flags = (uint8_t)(c->me.flags | (old.flags & CDB_COORD_JOURNAL));
-        c->me.nblocks = old.nblocks;
-        memcpy(c->me.blocks, old.blocks, sizeof old.blocks);
+        c->me.nranges = old.nranges;
+        memcpy(c->me.ranges, old.ranges, sizeof old.ranges);
     }
     if ((st = c->env.ops->open(c->env.ctx, c->path, CDB_ENV_CREATE, &c->st)) != CDB_OK)
         return st;
@@ -1100,7 +1163,7 @@ void cdb_coord_status_end(cdb_coord *c, const cdb_coord_status_save *save)
 void cdb_coord_forget_blocks(cdb_coord *c)
 {
     mx_lock(c);
-    c->me.nblocks = 0;
+    c->me.nranges = 0;
     mx_unlock(c);
 }
 
@@ -1422,19 +1485,173 @@ static cdb_status publish_pin_body(cdb_coord *c, uint64_t seq)
     return write_half(c);
 }
 
-static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t *first)
+/* ---------------------------------------- held-ID ranges (ADR-0013 C1, FSM-2) */
+
+/* Last ID of the run [start, start+count); caller guarantees range_id_valid. */
+static uint64_t range_last(uint64_t start, uint64_t count)
 {
-    uint8_t old_kind;
+    return start + (count - 1u);
+}
+
+/* Whether two same-store runs overlap. Both counts >= 1 and non-overflowing. */
+static int runs_overlap(uint64_t a_start, uint64_t a_count, uint64_t b_start, uint64_t b_count)
+{
+    return a_start <= range_last(b_start, b_count) && b_start <= range_last(a_start, a_count);
+}
+
+/* Re-establishes the canonical invariant (INV) on r->ranges in place:
+ * insertion-sort by (store, start_id), drop count-0 entries, coalesce
+ * same-store adjacents. Output count <= input count, so it never overflows. */
+static void canonicalize(cdb_coord_rec *r)
+{
+    unsigned i, j;
+    unsigned n = r->nranges;
+    for (i = 1; i < n; i++) {
+        struct cdb_coord_range key = r->ranges[i];
+        j = i;
+        while (j > 0
+               && (r->ranges[j - 1].store > key.store
+                   || (r->ranges[j - 1].store == key.store
+                       && r->ranges[j - 1].start_id > key.start_id))) {
+            r->ranges[j] = r->ranges[j - 1];
+            j--;
+        }
+        r->ranges[j] = key;
+    }
+    j = 0;
+    for (i = 0; i < n; i++) {
+        if (r->ranges[i].count == 0u)
+            continue;
+        if (j > 0 && r->ranges[j - 1].store == r->ranges[i].store
+            && r->ranges[j - 1].count <= UINT64_MAX - r->ranges[j - 1].start_id
+            && r->ranges[j - 1].start_id + r->ranges[j - 1].count == r->ranges[i].start_id) {
+            r->ranges[j - 1].count += r->ranges[i].count;
+        } else {
+            r->ranges[j++] = r->ranges[i];
+        }
+    }
+    r->nranges = (uint8_t)j;
+    memset(&r->ranges[j], 0, (CDB_COORD_MAX_RANGES - j) * sizeof r->ranges[0]);
+}
+
+/* Inserts the run [start, start+count) for store (count >= 1, disjoint from
+ * every same-store held run). Coalesces with an adjacent same-store run;
+ * CDB_E_OVERFLOW if a new entry is needed and the array is full (fail-closed:
+ * r is left unchanged). */
+static cdb_status insert_run(cdb_coord_rec *r, uint64_t store, uint64_t start, uint64_t count)
+{
+    int li = -1, ri = -1;
+    unsigned i, pos;
+    for (i = 0; i < r->nranges; i++) {
+        if (r->ranges[i].store != store)
+            continue;
+        if (r->ranges[i].count <= UINT64_MAX - r->ranges[i].start_id
+            && r->ranges[i].start_id + r->ranges[i].count == start)
+            li = (int)i;
+        if (count <= UINT64_MAX - start && start + count == r->ranges[i].start_id)
+            ri = (int)i;
+    }
+    if (li >= 0 && ri >= 0) {
+        r->ranges[li].count += count + r->ranges[ri].count;
+        for (i = (unsigned)ri; i + 1u < r->nranges; i++)
+            r->ranges[i] = r->ranges[i + 1];
+        r->nranges--;
+        memset(&r->ranges[r->nranges], 0, sizeof r->ranges[0]);
+        canonicalize(r);
+        return CDB_OK;
+    }
+    if (li >= 0) {
+        r->ranges[li].count += count;
+        canonicalize(r);
+        return CDB_OK;
+    }
+    if (ri >= 0) {
+        r->ranges[ri].start_id = start;
+        r->ranges[ri].count += count;
+        canonicalize(r);
+        return CDB_OK;
+    }
+    if (r->nranges >= CDB_COORD_MAX_RANGES)
+        return CDB_E_OVERFLOW;
+    pos = r->nranges;
+    for (i = 0; i < r->nranges; i++)
+        if (r->ranges[i].store > store
+            || (r->ranges[i].store == store && r->ranges[i].start_id > start)) {
+            pos = i;
+            break;
+        }
+    for (i = r->nranges; i > pos; i--)
+        r->ranges[i] = r->ranges[i - 1];
+    r->ranges[pos].store = store;
+    r->ranges[pos].start_id = start;
+    r->ranges[pos].count = count;
+    r->nranges++;
+    return CDB_OK;
+}
+
+/* Removes the held sub-span [start, start+count) for store. Each overlapping
+ * range yields a left and/or right remainder (drop, trim, or <=2 split).
+ * CDB_E_OVERFLOW if a split would exceed CDB_COORD_MAX_RANGES (r unchanged, no
+ * loss); CDB_E_MALFORMED for an ill-formed request span. A span not held is a
+ * no-op that leaves r identical. */
+static cdb_status release_run(cdb_coord_rec *r, uint64_t store, uint64_t start, uint64_t count)
+{
+    struct cdb_coord_range tmp[2u * CDB_COORD_MAX_RANGES];
+    unsigned i, n = 0;
+    uint64_t qe_last;
+
+    if (count == 0u)
+        return CDB_OK;
+    if (count - 1u > UINT64_MAX - start)
+        return CDB_E_MALFORMED;
+    qe_last = start + (count - 1u);
+    for (i = 0; i < r->nranges; i++) {
+        struct cdb_coord_range cur = r->ranges[i];
+        uint64_t cl = range_last(cur.start_id, cur.count);
+        if (cur.store != store || start > cl || cur.start_id > qe_last) {
+            tmp[n++] = cur;
+            continue;
+        }
+        if (cur.start_id < start) {
+            tmp[n].store = store;
+            tmp[n].start_id = cur.start_id;
+            tmp[n].count = start - cur.start_id;
+            n++;
+        }
+        if (cl > qe_last) {
+            tmp[n].store = store;
+            tmp[n].start_id = qe_last + 1u;
+            tmp[n].count = cl - qe_last;
+            n++;
+        }
+    }
+    if (n > CDB_COORD_MAX_RANGES)
+        return CDB_E_OVERFLOW;
+    for (i = 0; i < n; i++)
+        r->ranges[i] = tmp[i];
+    r->nranges = (uint8_t)n;
+    memset(&r->ranges[n], 0, (CDB_COORD_MAX_RANGES - n) * sizeof r->ranges[0]);
+    canonicalize(r);
+    return CDB_OK;
+}
+
+/* Claims count consecutive IDs for store at/above floor (ADR-0013 C1):
+ * append -> settle -> choose to a free run, inserted with coalescing. */
+static cdb_status claim_range_body(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t count,
+                                   uint64_t *start_id)
+{
+    struct cdb_coord_range saved[CDB_COORD_MAX_RANGES];
+    uint8_t saved_n, old_kind;
     uint64_t old_time, cand;
     unsigned sl, i;
     cdb_status st;
 
     if (!c->joined)
         return CDB_E_STATE;
-    if (c->me.nblocks >= CDB_COORD_MAX_BLOCKS)
-        return CDB_E_OVERFLOW;
-    if (floor == 0)
-        floor = 1;
+    if (count == 0u)
+        return CDB_E_MALFORMED;
+    if (floor == 0u)
+        floor = 1u;
     old_kind = c->me.req_kind;
     old_time = c->me.req_time;
 
@@ -1447,14 +1664,14 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
         cand = floor;
         for (;;) {
             int moved = 0;
-            for (i = 0; i < c->me.nblocks; i++) {
-                if (c->me.blocks[i].store == store
-                    && cand < c->me.blocks[i].first + CDB_COORD_ID_BLOCK
-                    && c->me.blocks[i].first < cand + CDB_COORD_ID_BLOCK) {
-                    cand = c->me.blocks[i].first + CDB_COORD_ID_BLOCK;
+            if (count - 1u > UINT64_MAX - cand)
+                return CDB_E_OVERFLOW; /* no room for the run: refuse (fail-closed) */
+            for (i = 0; i < c->me.nranges; i++)
+                if (c->me.ranges[i].store == store
+                    && runs_overlap(cand, count, c->me.ranges[i].start_id, c->me.ranges[i].count)) {
+                    cand = c->me.ranges[i].start_id + c->me.ranges[i].count;
                     moved = 1;
                 }
-            }
             for (sl = 0; sl < c->cfg.max_coords; sl++) {
                 if (sl == c->me.slot)
                     continue;
@@ -1462,35 +1679,37 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
                     return st;
                 if (!valid)
                     continue;
-                for (i = 0; i < r.nblocks; i++) {
-                    if (r.blocks[i].store == store && cand < r.blocks[i].first + CDB_COORD_ID_BLOCK
-                        && r.blocks[i].first < cand + CDB_COORD_ID_BLOCK) {
-                        cand = r.blocks[i].first + CDB_COORD_ID_BLOCK;
+                for (i = 0; i < r.nranges; i++)
+                    if (r.ranges[i].store == store
+                        && runs_overlap(cand, count, r.ranges[i].start_id, r.ranges[i].count)) {
+                        cand = r.ranges[i].start_id + r.ranges[i].count;
                         moved = 1;
                     }
-                }
             }
             if (!moved)
                 break;
         }
 
-        c->me.blocks[c->me.nblocks].store = store;
-        c->me.blocks[c->me.nblocks].first = cand;
-        c->me.nblocks++;
+        memcpy(saved, c->me.ranges, sizeof saved);
+        saved_n = c->me.nranges;
+        if ((st = insert_run(&c->me, store, cand, count)) != CDB_OK)
+            return st; /* full and no coalesce: refuse, tx splits or backs off */
 
         if (c->live_others == 0) {
             if ((st = write_half(c)) != CDB_OK) {
-                c->me.nblocks--;
+                memcpy(c->me.ranges, saved, sizeof saved);
+                c->me.nranges = saved_n;
                 return st;
             }
-            *first = cand;
+            *start_id = cand;
             return CDB_OK;
         }
 
         c->me.req_kind = CDB_COORD_REQ_ID_BLOCK;
         c->me.req_time = clock_us(c);
         if ((st = write_half(c)) != CDB_OK) {
-            c->me.nblocks--;
+            memcpy(c->me.ranges, saved, sizeof saved);
+            c->me.nranges = saved_n;
             c->me.req_kind =
                 old_kind == CDB_COORD_REQ_BATON ? old_kind : (uint8_t)CDB_COORD_REQ_NONE;
             c->me.req_time = old_kind == CDB_COORD_REQ_BATON ? old_time : 0u;
@@ -1498,7 +1717,8 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
         }
         pause_for(c, c->cfg.settle_ns);
         if ((st = scan(c)) != CDB_OK) {
-            c->me.nblocks--;
+            memcpy(c->me.ranges, saved, sizeof saved);
+            c->me.nranges = saved_n;
             c->me.req_kind =
                 old_kind == CDB_COORD_REQ_BATON ? old_kind : (uint8_t)CDB_COORD_REQ_NONE;
             c->me.req_time = old_kind == CDB_COORD_REQ_BATON ? old_time : 0u;
@@ -1510,7 +1730,8 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
             if (sl == c->me.slot)
                 continue;
             if ((st = cdb_coord_read_slot(c, sl, &r, &valid)) != CDB_OK) {
-                c->me.nblocks--;
+                memcpy(c->me.ranges, saved, sizeof saved);
+                c->me.nranges = saved_n;
                 c->me.req_kind =
                     old_kind == CDB_COORD_REQ_BATON ? old_kind : (uint8_t)CDB_COORD_REQ_NONE;
                 c->me.req_time = old_kind == CDB_COORD_REQ_BATON ? old_time : 0u;
@@ -1518,21 +1739,20 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
             }
             if (!valid)
                 continue;
-            for (i = 0; i < r.nblocks; i++) {
-                if (r.blocks[i].store != store || cand >= r.blocks[i].first + CDB_COORD_ID_BLOCK
-                    || r.blocks[i].first >= cand + CDB_COORD_ID_BLOCK)
+            for (i = 0; i < r.nranges; i++) {
+                if (r.ranges[i].store != store
+                    || !runs_overlap(cand, count, r.ranges[i].start_id, r.ranges[i].count))
                     continue;
-                if (c->peers[sl].live && r.req_kind == CDB_COORD_REQ_ID_BLOCK
-                    && i + 1u == r.nblocks) {
+                if (c->peers[sl].live && r.req_kind == CDB_COORD_REQ_ID_BLOCK) {
                     cdb_coord_brief pb, mine;
                     brief_of(&r, &pb);
                     brief_of(&c->me, &mine);
                     if (!cdb_coord_beats(&pb, &mine))
-                        continue;
+                        continue; /* I win this contested run */
                 }
                 lost = 1;
-                if (r.blocks[i].first + CDB_COORD_ID_BLOCK > floor)
-                    floor = r.blocks[i].first + CDB_COORD_ID_BLOCK;
+                if (r.ranges[i].start_id + r.ranges[i].count > floor)
+                    floor = r.ranges[i].start_id + r.ranges[i].count;
             }
         }
 
@@ -1541,30 +1761,41 @@ static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor,
         if (!lost) {
             if ((st = write_half(c)) != CDB_OK)
                 return st;
-            *first = cand;
+            *start_id = cand;
             return CDB_OK;
         }
-        c->me.nblocks--;
+        memcpy(c->me.ranges, saved, sizeof saved);
+        c->me.nranges = saved_n;
         if ((st = write_half(c)) != CDB_OK)
             return st;
     }
 }
 
-static cdb_status drop_block_body(cdb_coord *c, uint64_t store, uint64_t first)
+static cdb_status release_range_body(cdb_coord *c, uint64_t store, uint64_t start, uint64_t count)
 {
-    unsigned i, j = 0;
+    struct cdb_coord_range before[CDB_COORD_MAX_RANGES];
+    uint8_t before_n;
+    cdb_status st;
+
     if (!c->joined)
         return CDB_E_STATE;
-    for (i = 0; i < c->me.nblocks; i++) {
-        if (c->me.blocks[i].store == store && c->me.blocks[i].first == first)
-            continue;
-        c->me.blocks[j++] = c->me.blocks[i];
-    }
-    if (j == c->me.nblocks)
-        return CDB_OK;
-    memset(&c->me.blocks[j], 0, (c->me.nblocks - j) * sizeof c->me.blocks[0]);
-    c->me.nblocks = (uint8_t)j;
+    memcpy(before, c->me.ranges, sizeof before);
+    before_n = c->me.nranges;
+    if ((st = release_run(&c->me, store, start, count)) != CDB_OK)
+        return st; /* r left unchanged on OVERFLOW/MALFORMED (no loss) */
+    if (c->me.nranges == before_n && memcmp(before, c->me.ranges, sizeof before) == 0)
+        return CDB_OK; /* nothing held: idempotent no-op, no write */
     return write_half(c);
+}
+
+static cdb_status claim_block_body(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t *first)
+{
+    return claim_range_body(c, store, floor, CDB_COORD_ID_BLOCK, first);
+}
+
+static cdb_status drop_block_body(cdb_coord *c, uint64_t store, uint64_t first)
+{
+    return release_range_body(c, store, first, CDB_COORD_ID_BLOCK);
 }
 
 static cdb_status commit_ready_body(cdb_coord *c)
@@ -1764,6 +1995,15 @@ cdb_status cdb_coord_set_journal(cdb_coord *c, int in_use)
 cdb_status cdb_coord_publish_pin(cdb_coord *c, uint64_t seq)
 {
     LOCKED(publish_pin_body(c, seq));
+}
+cdb_status cdb_coord_claim_range(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t count,
+                                 uint64_t *start_id)
+{
+    LOCKED(claim_range_body(c, store, floor, count, start_id));
+}
+cdb_status cdb_coord_release_range(cdb_coord *c, uint64_t store, uint64_t start_id, uint64_t count)
+{
+    LOCKED(release_range_body(c, store, start_id, count));
 }
 cdb_status cdb_coord_claim_block(cdb_coord *c, uint64_t store, uint64_t floor, uint64_t *first)
 {

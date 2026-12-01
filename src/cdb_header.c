@@ -268,7 +268,11 @@ cdb_status cdb_header_create(const cdb_storage *st, const cdb_header *h, cdb_hea
     cdb_status s;
 
     rec.epoch = (uint8_t)CDB_HEADER_EPOCH;
-    rec.incompat_flags |= CDB_FEATURES_INCOMPAT_REQUIRED;
+    /* The new build's coordinator uses the held-ID range slot format (ADR-0013
+     * C1), so every store it creates advertises CDB_FEATURE_COORD_RANGES: an
+     * old build refuses it rather than misreading the new coordinator halves.
+     * KNOWN-only (not REQUIRED), so old-format stores stay openable here. */
+    rec.incompat_flags |= CDB_FEATURES_INCOMPAT_REQUIRED | CDB_FEATURE_COORD_RANGES;
     rec.committed_seq = 1;
     rec.ring_size = (uint16_t)CDB_HEADER_SLOTS;
     rec.role = CDB_ROLE_COMMITTED;
@@ -397,7 +401,8 @@ cdb_status cdb_header_commit(const cdb_storage *st, cdb_header_state *hs, const 
     memcpy(rec.db_id, hs->record.db_id, sizeof rec.db_id);
     rec.order = hs->record.order;
     rec.incompat_flags |=
-        hs->record.incompat_flags & CDB_FEATURES_INCOMPAT_REQUIRED; /* never dropped */
+        hs->record.incompat_flags
+        & (CDB_FEATURES_INCOMPAT_REQUIRED | CDB_FEATURE_COORD_RANGES); /* never dropped */
     rec.committed_seq = hs->record.committed_seq + 1;
     rec.role = CDB_ROLE_COMMITTED;
     if ((s = write_next(st, hs, &rec)) != CDB_OK)

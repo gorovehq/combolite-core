@@ -49,13 +49,23 @@
                         * an old build whose KNOWN mask lacks the bit refuses a zoned    \
                         * file (incompat & ~KNOWN != 0 => CDB_E_UNSUPPORTED), exactly    \
                         * as for MULTIPAGE_EXTENT. */
+#define CDB_FEATURE_COORD_RANGES                                                         \
+    (UINT64_C(1) << 3) /* incompatible: the coordinator slot format carries held entry  \
+                        * IDs as (store, start_id, count) ranges (ADR-0013 Slice C1),    \
+                        * not fixed 1024-ID blocks. Set on a store the new build creates \
+                        * (its coordinator always uses the range format). KNOWN-only     \
+                        * (not REQUIRED): an old build whose KNOWN mask lacks the bit     \
+                        * refuses the store (incompat & ~KNOWN != 0 => CDB_E_UNSUPPORTED) \
+                        * rather than misreading the new slot halves; a store written by  \
+                        * a build that never sets it stays old-build-readable. */
 
 /* Feature flags this build understands, per class (spec 1.2). Each feature
  * adds its bit here as it is implemented. */
 #define CDB_FEATURES_COMPAT_KNOWN UINT64_C(0)
 #define CDB_FEATURES_ROCOMPAT_KNOWN CDB_FEATURE_RO_VEC_CHANGES
-#define CDB_FEATURES_INCOMPAT_KNOWN \
-    (CDB_FEATURE_IN_STORE_SLOT | CDB_FEATURE_MULTIPAGE_EXTENT | CDB_FEATURE_PAGE_ZONES)
+#define CDB_FEATURES_INCOMPAT_KNOWN                                                     \
+    (CDB_FEATURE_IN_STORE_SLOT | CDB_FEATURE_MULTIPAGE_EXTENT | CDB_FEATURE_PAGE_ZONES  \
+     | CDB_FEATURE_COORD_RANGES)
 
 /* Incompatible features every file this build opens must have: the format
  * before them is not supported (spec 14.2.7). cdb_header_create sets them. */

@@ -535,23 +535,28 @@ static cdb_status doc_put(uint64_t store, int64_t val, uint64_t *entry)
  * / raise_block_counters), rather than leaving them for the next transaction. */
 static void test_held_blocks(void)
 {
+    /* STORES is past half the per-slot range cap (CDB_COORD_MAX_RANGES, now 14
+     * after ADR-0013 C1) so the commit auto-reconciles, yet within it so all
+     * claims fit in one transaction. Each distinct store is a non-adjacent
+     * held range. */
+    enum { STORES = 12u };
     uint64_t ids[16];
     unsigned i = 0;
     char name[8];
     cfg.apply = NULL; /* document model */
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_kv("blk"));
 
-    for (i = 0; i < 16u; i++) {
+    for (i = 0; i < STORES; i++) {
         name[0] = 's';
         name[1] = (char)('a' + (int)i);
         name[2] = '\0';
         TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_store(&db, name, 2, CDB_MODEL_DOCUMENT, &ids[i]));
     }
     /* insert into every store in one transaction, so each claims a block and
-     * the held-block count climbs past half the maximum at once; the commit
-     * then auto-reconciles and releases the held blocks. */
+     * the held-range count climbs past half the maximum at once; the commit
+     * then auto-reconciles and releases the held ranges. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
-    for (i = 0; i < 16u; i++) {
+    for (i = 0; i < STORES; i++) {
         uint64_t e = 0;
         TEST_ASSERT_EQUAL_INT(CDB_OK, doc_put(ids[i], (int64_t)i, &e));
     }
