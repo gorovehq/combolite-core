@@ -1,5 +1,10 @@
 # Plan: liveness step 6, `coord/primary` and the slot count
 
+> **SUPERSEDED (2026-12-01) by [ADR-0013](../adr/0013-coordinator-slot-format.md).** This plan's
+> **open** decisions (D4 + reviewer changes 1–2) are decided and adopted in ADR-0013; its decided
+> content (D1–D3, §2/§4/§5) is folded in there. Read ADR-0013 as the authoritative design; this
+> plan remains as historical context only.
+
 Status, 2026-11-07: **written, not approved, not started.** Drafted by session combolite-25 and reviewed by session combolite-88. Basis: `main` at `ef3def4` (= `fix_pipeline-unopenable` at `4b0bedc`). Spec: 5.2, 5.9.5, 14.5.1. "PROPOSAL" marks a detail the spec does not settle.
 
 ## Owner decisions so far
