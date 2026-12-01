@@ -34,6 +34,11 @@ enum {
     CDB_TAG_OBJECT = 0x44,
     CDB_TAG_VECTOR = 0x45,
     CDB_TAG_BLOB = 0x46,
+    /* A collated string (ADR-0009 slice S4): the application's collation sort
+     * key ("active key", spec 6.2) followed by the human-readable display
+     * string. Variable-size (>= 0x40), so a reader that does not know it can
+     * still skip it by its length prefix. */
+    CDB_TAG_COLLATED = 0x47,
     CDB_TAG_FIRST_VARIABLE = 0x40
 };
 
@@ -54,6 +59,12 @@ typedef enum cdb_value_type {
     CDB_TYPE_OBJECT,
     CDB_TYPE_VECTOR,
     CDB_TYPE_BLOB_REF,
+    /* A collated string (ADR-0009 slice S4): carries both an application-supplied
+     * collation sort key (indexed -- see cdb_key_collated) and a display string
+     * (stored, returned on read). Inserted before CDB_TYPE_UNKNOWN so every
+     * persisted type value above stays unchanged and UNKNOWN remains the
+     * terminal sentinel. */
+    CDB_TYPE_COLLATED_STRING,
     CDB_TYPE_UNKNOWN /* a variable-size tag this build does not know; skippable */
 } cdb_value_type;
 
@@ -143,6 +154,19 @@ cdb_status cdb_value_write_ref(cdb_value_writer *w, uint64_t store_id, uint64_t 
 /* Rejects text that is not well-formed UTF-8. */
 cdb_status cdb_value_write_string(cdb_value_writer *w, const char *utf8, size_t len);
 cdb_status cdb_value_write_binary(cdb_value_writer *w, const void *data, size_t len);
+/* Writes a COLLATED string (ADR-0009 slice S4): the application-supplied
+ * collation sort key ("active key", spec 6.2) plus the human-readable display
+ * string. The index keys the SORT KEY (cdb_key_collated), so the ordering is
+ * whatever the application's sort key defines (locale-aware, and possibly
+ * different from raw UTF-8 order); a read returns the DISPLAY string. The active
+ * key is REQUIRED: a NULL or zero-length sortkey is CDB_E_INVALID_ARG (fail
+ * closed). display must be well-formed UTF-8 (as cdb_value_write_string); a NULL
+ * display with a nonzero length is CDB_E_INVALID_ARG. The core stores and
+ * memcmp-compares the sort key and never interprets a locale -- no ICU
+ * dependency; the built-in default collation (S5) is deferred. */
+cdb_status cdb_value_write_collated_string(cdb_value_writer *w, const uint8_t *sortkey,
+                                           size_t sortkey_len, const char *display,
+                                           size_t display_len);
 /* unscaled_be: the unscaled integer in shortest big-endian two's complement. */
 cdb_status cdb_value_write_decimal(cdb_value_writer *w, uint64_t scale, const uint8_t *unscaled_be,
                                    size_t unscaled_len);
@@ -223,6 +247,16 @@ typedef struct cdb_value {
             const uint8_t *data;
             size_t data_len;
         } vector;
+        /* A collated string (ADR-0009 slice S4). Both views point into the
+         * buffer the value was read from (no copy). sortkey is the application's
+         * collation sort key (what the index keys, via cdb_key_collated);
+         * display is the human-readable UTF-8 returned on read. */
+        struct {
+            const uint8_t *sortkey;
+            size_t sortkey_len;
+            const uint8_t *display;
+            size_t display_len;
+        } collated;
         cdb_blob_ref blob;
     } as;
 } cdb_value;

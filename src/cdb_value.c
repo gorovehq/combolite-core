@@ -495,6 +495,45 @@ cdb_status cdb_value_write_binary(cdb_value_writer *w, const void *data, size_t 
     return w_bytes(w, CDB_TAG_BINARY, data, len);
 }
 
+/* Tag, payload length, then the payload: the sort-key length as a varint, the
+ * sort-key bytes, then the display bytes (whose length is the payload
+ * remainder). The index keys the SORT KEY (cdb_key_collated); a read returns the
+ * DISPLAY string. Fail closed (ADR-0009 slice S4): the active key is required,
+ * so a NULL or empty sort key is CDB_E_INVALID_ARG; the display must be
+ * well-formed UTF-8, and a NULL display with a nonzero length is
+ * CDB_E_INVALID_ARG. Lengths are bounded so the payload arithmetic cannot
+ * overflow. */
+cdb_status cdb_value_write_collated_string(cdb_value_writer *w, const uint8_t *sortkey,
+                                           size_t sortkey_len, const char *display,
+                                           size_t display_len)
+{
+    size_t payload;
+    cdb_status s = w_begin_value(w);
+    if (s != CDB_OK)
+        return s;
+    if (sortkey == NULL || sortkey_len == 0)
+        return w_fail(w, CDB_E_INVALID_ARG);
+    if (display == NULL && display_len != 0)
+        return w_fail(w, CDB_E_INVALID_ARG);
+    if (display_len != 0 && !cdb_value_utf8_valid((const uint8_t *)display, display_len))
+        return w_fail(w, CDB_E_INVALID_ARG);
+    /* Each length kept well below SIZE_MAX/2 so sort key + display + the small
+     * varints can never wrap the payload or the room request. */
+    if (sortkey_len > SIZE_MAX / 2u - CDB_VARINT_MAX_LEN - 1u
+        || display_len > SIZE_MAX / 2u - CDB_VARINT_MAX_LEN - 1u)
+        return w_fail(w, CDB_E_OVERFLOW);
+    payload = cdb_varint_size(sortkey_len) + sortkey_len + display_len;
+    if ((s = w_room(w, 1 + cdb_varint_size(payload) + payload)) != CDB_OK)
+        return s;
+    w_put_byte(w, CDB_TAG_COLLATED);
+    w_put_varint(w, payload);
+    w_put_varint(w, sortkey_len);
+    w_put(w, sortkey, sortkey_len);
+    w_put(w, display, display_len);
+    w_end_value(w);
+    return CDB_OK;
+}
+
 /* Tag, payload length, then the payload: the scale as a varint and the
  * unscaled integer as big-endian two's complement. The caller passes the
  * shortest form (no byte that only repeats the sign); in compact mode the
@@ -932,6 +971,23 @@ cdb_status cdb_value_read(const uint8_t *buf, size_t len, cdb_byte_order order, 
     switch (buf[0]) {
     case CDB_TAG_STRING: out->type = CDB_TYPE_STRING; return CDB_OK;
     case CDB_TAG_BINARY: out->type = CDB_TYPE_BINARY; return CDB_OK;
+    case CDB_TAG_COLLATED: {
+        /* The sort-key length, the sort-key bytes, then the display bytes (the
+         * payload remainder). The active key is required, so a zero length or a
+         * length that runs past the payload is malformed; the display may be
+         * empty. The display's UTF-8 is the validator's job (as for a string). */
+        uint64_t sk_len;
+        if ((s = read_varint(&p, pend, &sk_len)) != CDB_OK)
+            return s == CDB_E_TRUNCATED ? CDB_E_MALFORMED : s;
+        if (sk_len == 0 || sk_len > (uint64_t)(pend - p))
+            return CDB_E_MALFORMED;
+        out->type = CDB_TYPE_COLLATED_STRING;
+        out->as.collated.sortkey = p;
+        out->as.collated.sortkey_len = (size_t)sk_len;
+        out->as.collated.display = p + sk_len;
+        out->as.collated.display_len = (size_t)(pend - (p + sk_len));
+        return CDB_OK;
+    }
     case CDB_TAG_DECIMAL:
         /* The scale, then at least one byte of unscaled integer. */
         if ((s = read_varint(&p, pend, &out->as.decimal.scale)) != CDB_OK)
@@ -1297,6 +1353,12 @@ static cdb_status validate_at(const validate_ctx *c, const uint8_t *buf, size_t 
     }
     case CDB_TYPE_STRING:
         if (!cdb_value_utf8_valid(v.payload, v.payload_len))
+            return CDB_E_MALFORMED;
+        break;
+    case CDB_TYPE_COLLATED_STRING:
+        /* The display string must be well-formed UTF-8, like a plain string; the
+         * reader already rejected an empty sort key (ADR-0009 slice S4). */
+        if (!cdb_value_utf8_valid(v.as.collated.display, v.as.collated.display_len))
             return CDB_E_MALFORMED;
         break;
     case CDB_TYPE_DECIMAL:

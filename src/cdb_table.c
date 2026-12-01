@@ -83,8 +83,11 @@ static int type_ok(int type)
  * canonical-bytes EQUALITY key in slice S3 (cdb_key_vector): it supports exact
  * match / uniqueness / dedup only -- a vector has no meaningful total order, so
  * its key is NOT a range or similarity key (use the vector/ANN index for
- * nearest-neighbour). BLOB_REF (an opaque large-value reference) and any
- * unknown tag remain the only non-indexable types: the default:0 branch is
+ * nearest-neighbour). COLLATED STRING gained an order-preserving key over its
+ * application sort key in slice S4 (cdb_key_collated), so it too is indexable
+ * (locale order from the active key, not the display). BLOB_REF (an opaque
+ * large-value reference) and any unknown tag remain the only non-indexable
+ * types: the default:0 branch is
  * reached only by them. Attempting to index a non-indexable column returns
  * CDB_E_INVALID_ARG (add_index), not silent wrong ordering. */
 static int indexable(int type)
@@ -101,7 +104,8 @@ static int indexable(int type)
     case CDB_TYPE_BINARY:
     case CDB_TYPE_ARRAY:
     case CDB_TYPE_OBJECT:
-    case CDB_TYPE_VECTOR: return 1;
+    case CDB_TYPE_VECTOR:
+    case CDB_TYPE_COLLATED_STRING: return 1;
     default: return 0;
     }
 }
@@ -552,6 +556,10 @@ static cdb_status key_part(cdb_key_builder *kb, const cdb_value *v, int found, c
     case CDB_TYPE_ARRAY: return cdb_key_array(kb, v, order);
     case CDB_TYPE_OBJECT: return cdb_key_object(kb, v, order);
     case CDB_TYPE_VECTOR: return cdb_key_vector(kb, v);
+    case CDB_TYPE_COLLATED_STRING:
+        /* Key the application SORT KEY (the active key), never the display, so
+         * the index orders by the application's collation (ADR-0009 slice S4). */
+        return cdb_key_collated(kb, v->as.collated.sortkey, v->as.collated.sortkey_len);
     default: return CDB_E_CORRUPT;
     }
 }

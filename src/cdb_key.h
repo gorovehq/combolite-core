@@ -7,12 +7,18 @@
  * concatenation of their components. Strings use binary (UTF-8 byte) order;
  * language-aware collation comes later (spec 14.8.5).
  *
- * #40 FR5 (documented deferrals, not defects): string keys sort by raw UTF-8
- * byte order only -- locale/language-aware collation (spec 14.8.5) is future
- * work, so ordering of accented or case-varying text is byte-order, not
- * dictionary order. Application-defined "active keys" (spec 6.2) are likewise
- * not yet implemented. Both are deferred; the current behavior is correct and
- * deterministic for byte-order keys. */
+ * #40 FR5 (documented deferrals, not defects): a plain string key
+ * (cdb_key_string) sorts by raw UTF-8 byte order only, so ordering of accented
+ * or case-varying text is byte-order, not dictionary order.
+ *
+ * ADR-0009 slice S4 adds language-aware ordering through application "active
+ * keys" (spec 6.2, 14.8.5): the application precomputes a collation sort key
+ * (via its own ICU/CLDR) and cdb_key_collated keys those opaque bytes under
+ * CDB_KEY_RANK_COLLATED. The order is the sort key's byte order, which can
+ * legitimately differ from raw UTF-8 -- the core stores and memcmp-compares the
+ * bytes and knows no locale, so there is no ICU dependency in the embeddable
+ * core. A built-in default collation (a bundled DUCET/CLDR subset behind a
+ * feature flag) is DEFERRED to a later slice (S5); it is not built here. */
 #ifndef CDB_KEY_H
 #define CDB_KEY_H
 
@@ -30,6 +36,14 @@
 #define CDB_KEY_RANK_FLOAT 0x38u
 #define CDB_KEY_RANK_TIMESTAMP 0x40u
 #define CDB_KEY_RANK_STRING 0x50u
+/* Collated string EQUALITY-AND-ORDER rank (ADR-0009 slice S4). Strictly between
+ * STRING (0x50) and BINARY (0x58), so collated strings form their own ordered
+ * domain. The key is the application-supplied collation sort key ("active key",
+ * spec 6.2) escaped exactly like a plain string (00 -> 00 FF, 00 00 terminator),
+ * so its memcmp order is whatever order the application's sort key defines --
+ * which can differ from raw UTF-8 byte order. The built-in default collation
+ * (S5) is deferred. */
+#define CDB_KEY_RANK_COLLATED 0x54u
 #define CDB_KEY_RANK_BINARY 0x58u
 #define CDB_KEY_RANK_REF 0x60u
 /* Composite ranks (ADR-0009 slice S2). Placed after every scalar rank (REF
@@ -56,7 +70,8 @@
  * happens to share data bytes. The memcmp order of two DISTINCT vectors is
  * arbitrary-but-stable (their canonical-byte order), and MUST NOT be read as
  * similarity: a vector range scan is meaningless -- use the vector/ANN index
- * for nearest-neighbour. Language-aware collation (slice S4) is deferred. */
+ * for nearest-neighbour. Language-aware collation landed in slice S4
+ * (cdb_key_collated / CDB_KEY_RANK_COLLATED). */
 #define CDB_KEY_RANK_VECTOR 0x78u
 
 /* Recursion cap when building a composite key. Stricter than
@@ -98,6 +113,19 @@ cdb_status cdb_key_timestamp(cdb_key_builder *k, int64_t ticks);
  * so a string sorts before any longer string it prefixes. */
 cdb_status cdb_key_string(cdb_key_builder *k, const char *s, size_t len);
 cdb_status cdb_key_binary(cdb_key_builder *k, const void *data, size_t len);
+/* Order-preserving key for a COLLATED string (ADR-0009 slice S4). sortkey is the
+ * application-computed collation sort key (the "active key", spec 6.2); its bytes
+ * are escaped (00 -> 00 FF) and the component ends with 00 00 under
+ * CDB_KEY_RANK_COLLATED, exactly as cdb_key_string, so a sort key that is a
+ * prefix of another sorts before it and an embedded 0x00 does not truncate the
+ * key. The resulting memcmp order IS the order the application's sort key
+ * defines, which can differ from raw UTF-8 order -- the core keys the bytes and
+ * knows no locale. The DISPLAY string is NOT keyed; it is stored at the value
+ * layer (cdb_value_write_collated_string) and returned on read. A NULL sortkey
+ * with a nonzero length is CDB_E_INVALID_ARG; an over-long sort key fails closed
+ * with CDB_E_BUFFER_TOO_SMALL and no partial key (put_rank reserves the whole
+ * component first). The built-in default collation (S5) is deferred. */
+cdb_status cdb_key_collated(cdb_key_builder *k, const uint8_t *sortkey, size_t len);
 cdb_status cdb_key_ref(cdb_key_builder *k, uint64_t store_id, uint64_t entry_id);
 /* Order-preserving composite key for an ARRAY value (ADR-0009 slice S2). Each
  * element is emitted as its own rank-tagged, self-delimiting sub-key in element
@@ -132,8 +160,8 @@ cdb_status cdb_key_object(cdb_key_builder *k, const cdb_value *object, cdb_byte_
  * correct equality key; the relative memcmp order of two DIFFERENT vectors is
  * arbitrary-but-stable (canonical-byte order) and is NOT similarity -- a vector
  * range scan is meaningless, so use the vector/ANN index for nearest-neighbour.
- * cdb_key_compare, the index node format and the B-tree are unchanged. S4
- * (collation) is deferred.
+ * cdb_key_compare, the index node format and the B-tree are unchanged. Collation
+ * via application active keys landed in slice S4 (cdb_key_collated).
  *
  * Fails closed with NO partial key: CDB_E_INVALID_ARG (wrong-typed argument,
  * unknown element type, or a dims/data-length mismatch -- the length is
