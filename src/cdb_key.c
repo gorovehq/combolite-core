@@ -4,6 +4,25 @@
 #include "combolite/cdb_value.h"
 #include "cdb_endian.h"
 #include "cdb_key.h"
+#include "cdb_perf.h"
+
+#ifdef CDB_PERF_COUNTERS
+#include <stdlib.h> /* getenv: perf-gate chaos lever (bench/gate only) */
+/* TU-local work counters for the cdb_key hot path (#107 slice 1). Caller-/TU-owned
+ * POD, no heap; present only under the bench/gate flag, so the shipped embeddable
+ * build carries neither the counters nor the accessors. */
+static cdb_perf_counters g_key_pc;
+
+const cdb_perf_counters *cdb_key_perf_read(void)
+{
+    return &g_key_pc;
+}
+
+void cdb_key_perf_reset(void)
+{
+    memset(&g_key_pc, 0, sizeof g_key_pc);
+}
+#endif
 
 void cdb_key_init(cdb_key_builder *k, uint8_t *buf, size_t cap)
 {
@@ -32,8 +51,10 @@ static cdb_status room(cdb_key_builder *k, size_t n)
 static cdb_status put_rank(cdb_key_builder *k, unsigned rank, size_t more)
 {
     cdb_status s = room(k, 1 + more);
-    if (s == CDB_OK)
+    if (s == CDB_OK) {
         k->buf[k->len++] = (uint8_t)rank;
+        CDB_PERF_INC(&g_key_pc, key_build_bytes, 1); /* #107: one rank byte written */
+    }
     return s;
 }
 
@@ -269,6 +290,14 @@ static cdb_status put_escaped(cdb_key_builder *k, unsigned rank, const uint8_t *
     }
     k->buf[k->len++] = 0;
     k->buf[k->len++] = 0;
+    CDB_PERF_INC(&g_key_pc, key_build_bytes, len + zeros + 2u); /* #107: body + 2 terminators */
+#ifdef CDB_PERF_COUNTERS
+    if (getenv("CDB_PERF_CHAOS") != NULL) {
+        size_t cz;
+        for (cz = 0; cz < len; cz++)
+            CDB_PERF_INC(&g_key_pc, key_build_bytes, 1); /* chaos lever: inflate work -> gate RED */
+    }
+#endif
     return CDB_OK;
 }
 
@@ -566,6 +595,7 @@ int cdb_key_compare(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen
 {
     size_t n = alen < blen ? alen : blen;
     int c = n ? memcmp(a, b, n) : 0;
+    CDB_PERF_INC(&g_key_pc, key_cmp_bytes, n); /* #107: bytes this compare examined */
     if (c != 0)
         return c < 0 ? -1 : 1;
     return alen < blen ? -1 : alen > blen ? 1 : 0;

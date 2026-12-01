@@ -1,0 +1,45 @@
+# Speed-tenet performance-regression gate (#107, slice 1) — DISABLED.
+#
+# This workflow is authored but intentionally NOT ENABLED, under the active
+# account-wide CI/CD billing HOLD (master §1: hosted CI deferred on every
+# project; build and run all gates LOCALLY only). It must not consume Actions
+# minutes until the hold is lifted for THIS project, by name, by the owner.
+#
+# Two independent guards keep it inert:
+#   1. `on: workflow_dispatch` only — it never triggers on push/PR/schedule.
+#   2. a job-level `if: ${{ false }}` — even a manual dispatch runs no steps.
+#
+# Locally the same gate runs via `scripts/check.sh` (which calls
+# `scripts/perf_gate.sh`) — that is the enforcement point while CI is on hold.
+#
+# ── How to RE-ENABLE (only when the owner lifts the hold for this project) ──
+#   1. Confirm the owner has named THIS project to re-enable (never bulk-enable).
+#   2. Change `on:` to include the intended triggers, e.g.:
+#          on:
+#            pull_request:
+#            push:
+#              branches: [main]
+#   3. Remove the `if: ${{ false }}` line from the job.
+#   4. Keep it a REQUIRED status check in branch protection so a regression blocks
+#      merge (master §4: security/quality gates are merge-blocking).
+name: perf-regression-gate
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  perf-regression-gate:
+    # DISABLED under the billing hold — delete this line to enable (see header).
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang python3
+      - name: Run the deterministic work-metric perf gate
+        run: ./scripts/perf_gate.sh

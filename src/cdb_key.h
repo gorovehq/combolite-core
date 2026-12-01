@@ -177,4 +177,12 @@ cdb_status cdb_key_u64(cdb_key_builder *k, uint64_t v);
 /* memcmp order with the shorter key first on a tie. */
 int cdb_key_compare(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
 
+#ifdef CDB_PERF_COUNTERS
+#include "cdb_perf.h"
+/* Perf-gate accessors (#107 slice 1), instrumented build only. Return/zero the
+ * live TU-local cdb_key work counters (key_build_bytes, key_cmp_bytes). */
+const cdb_perf_counters *cdb_key_perf_read(void);
+void cdb_key_perf_reset(void);
+#endif
+
 #endif

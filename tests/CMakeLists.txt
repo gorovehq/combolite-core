@@ -297,3 +297,28 @@ cdb_add_test(test_db_query_edge)
 cdb_add_test(test_blob_external)
 cdb_add_test(test_doc_compress)
 cdb_add_test(test_proc_blob_opcode)
+
+# --- #107 slice 1: Speed-tenet performance-regression gate ---
+# Deterministic work-metric bench. Needs the faultdev device (combolite_testing)
+# for a hermetic pager workload, so it also links combolite_testing. It reads
+# counters that exist only in a -DCDB_PERF_COUNTERS=ON build; OFF it still compiles
+# (default ctest build) and exits non-zero if ever run. Benches are not ctest
+# targets; scripts/perf_gate.sh builds + runs this in a dedicated ON build.
+add_executable(bench_perf_gate bench_perf_gate.c)
+target_link_libraries(bench_perf_gate PRIVATE combolite combolite_testing)
+target_include_directories(bench_perf_gate PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(bench_perf_gate PRIVATE ${CDB_WARNINGS})
+
+# Counter unit tests (AC1-AC3). Guarded: with CDB_PERF_COUNTERS OFF (default ctest
+# build) it compiles + reports a skip (suite stays green); ON it asserts the
+# deterministic counter behaviour.
+cdb_add_test(test_perf_counters)
+
+# The gate's own shell test (AC4-AC9, incl. the chaos red->green proof). Runs the
+# whole gate against a dedicated ON build in its own temp dir (hermetic).
+add_test(NAME "combolite-core:test_perf_gate"
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CDB_PERF_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "bash" "${PROJECT_SOURCE_DIR}/tests/test_perf_gate.sh")
+set_tests_properties("combolite-core:test_perf_gate" PROPERTIES
+  LABELS "combolite-core" TIMEOUT 900)

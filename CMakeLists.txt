@@ -208,6 +208,18 @@ endif()
 message(STATUS "CDB_PROFILE=${CDB_PROFILE}")
 message(STATUS "CDB_CONCURRENT=${CDB_CONCURRENT}")
 
+# Speed-tenet performance-regression gate (#107 slice 1). OFF by default: the
+# shipped/default/ctest builds carry ZERO perf-counter instructions on the hot
+# paths (counters live behind #ifdef CDB_PERF_COUNTERS, src/cdb_perf.h). ON
+# compiles cdb_key/cdb_pager with deterministic work counters so the bench and
+# scripts/perf_gate.sh can read + compare them. PUBLIC so the bench/tests inherit
+# the define. Measurement flag only -- never enable for a shipped/embeddable build.
+option(CDB_PERF_COUNTERS "Instrument cdb_key/cdb_pager hot paths with perf-gate work counters (#107; bench/gate only, OFF ships)" OFF)
+if(CDB_PERF_COUNTERS)
+  target_compile_definitions(combolite PUBLIC CDB_PERF_COUNTERS=1)
+endif()
+message(STATUS "CDB_PERF_COUNTERS=${CDB_PERF_COUNTERS}")
+
 # The optional accelerator library, combolite_accel (spec 18.1, 18.5):
 # never part of the core, host profile only, with a CUDA backend, a Vulkan
 # one, or both. CUDA is enabled here, at the top, because the tests link
