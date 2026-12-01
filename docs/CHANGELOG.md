@@ -13,6 +13,15 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Speed-tenet performance-regression gate — slice 1 (#107).** Deterministic work-metric
+  gate on the key-build/compare and pager-resolve hot paths. `CDB_PERF_COUNTERS` (OFF by
+  default — zero added instructions in the shipped/embeddable build) instruments `cdb_key`
+  and `cdb_pager`; `tests/bench_perf_gate` emits reproducible work counts from a fixed seeded
+  workload; `scripts/perf_gate.sh` (run via `scripts/check.sh`) blocks on any regression vs
+  `tests/perf/baseline.json`, fail-closed (errored/missing = fail); wall-clock is advisory
+  only. A `CDB_PERF_CHAOS` lever proves red→green. A hosted CI job is authored but DISABLED
+  under the active billing hold.
+
 - **Dual-build concurrency flag — `CDB_CONCURRENT` (ADR-0012 slice DB1).** combolite-core
   can now be built in two profiles: **`CDB_CONCURRENT=OFF` (default)** is the
   **embeddable** core — byte-for-byte unchanged, no-heap-in-core, single-threaded,

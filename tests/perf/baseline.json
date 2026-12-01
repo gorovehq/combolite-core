@@ -1,0 +1,21 @@
+{
+  "metrics": {
+    "key_build_bytes": {
+      "count": 7139,
+      "tol": 0.0
+    },
+    "key_cmp_bytes": {
+      "count": 4982,
+      "tol": 0.0
+    },
+    "pager_key_cmps": {
+      "count": 2802,
+      "tol": 0.0
+    },
+    "pager_node_loads": {
+      "count": 12,
+      "tol": 0.0
+    }
+  },
+  "tolerance_default": 0.0
+}

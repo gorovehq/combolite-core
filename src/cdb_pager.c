@@ -28,6 +28,23 @@
 #include "cdb_crc32c.h"
 #include "cdb_endian.h"
 #include "cdb_pager.h"
+#include "cdb_perf.h"
+
+#ifdef CDB_PERF_COUNTERS
+/* TU-local work counters for the cdb_pager logical->physical resolve path (#107
+ * slice 1). Caller-/TU-owned POD, no heap; present only under the bench/gate flag. */
+static cdb_perf_counters g_pager_pc;
+
+const cdb_perf_counters *cdb_pager_perf_read(void)
+{
+    return &g_pager_pc;
+}
+
+void cdb_pager_perf_reset(void)
+{
+    memset(&g_pager_pc, 0, sizeof g_pager_pc);
+}
+#endif
 
 /* Anchor-map page payload: an 8-byte node header (level, flags), then for
  * the root a 32-byte area (next logical ID, free-space chain roots), then
@@ -1174,6 +1191,7 @@ static cdb_pager_node *find_node(cdb_pager *p, unsigned level, uint64_t number)
     size_t i;
     for (i = 0; i < p->node_count; i++) {
         cdb_pager_node *n = &p->cfg.nodes[i];
+        CDB_PERF_INC(&g_pager_pc, pager_key_cmps, 1); /* #107: one node-cache comparison */
         if (n->in_use && n->level == level && n->number == number)
             return n;
     }
@@ -1234,6 +1252,7 @@ static cdb_status load_node(cdb_pager *p, cdb_pager_node *n)
     cdb_page_header h;
     int ok_p = 0, ok_m = 0;
 
+    CDB_PERF_INC(&g_pager_pc, pager_node_loads, 1); /* #107: one anchor-map node load */
     if (n->phys_primary
         && read_page(p, n->phys_primary, n->primary, CDB_PAGE_TYPE_ANCHOR_MAP, &h) == CDB_OK)
         ok_p = node_page_ok(p, n->primary, n->level, root);

@@ -575,4 +575,12 @@ cdb_status cdb_pager_target_page_size(cdb_pager *p, uint8_t page_log2);
 cdb_status cdb_pager_zone_free_pages(const cdb_pager *p, unsigned zone_index, uint64_t *pages,
                                      uint64_t *extents);
 
+#ifdef CDB_PERF_COUNTERS
+#include "cdb_perf.h"
+/* Perf-gate accessors (#107 slice 1), instrumented build only. Return/zero the
+ * live TU-local cdb_pager resolve-path counters (pager_node_loads, pager_key_cmps). */
+const cdb_perf_counters *cdb_pager_perf_read(void);
+void cdb_pager_perf_reset(void);
+#endif
+
 #endif
