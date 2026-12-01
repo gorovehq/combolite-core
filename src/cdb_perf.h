@@ -21,13 +21,20 @@
 
 #include <stdint.h>
 
-/* Work counts for the two slice-1 hot paths. Index range-scan and the commit
- * path are slice 2 and are deliberately not covered here. */
+/* Work counts for the budgeted critical paths. Slice 1 (#107) covered the key
+ * build/compare and pager resolve paths; slice 2 (#113) adds the B+tree range
+ * scan and the pager commit path -- eight deterministic work metrics over four
+ * named paths. Every field is a flag-gated increment target; none exists in the
+ * shipped (CDB_PERF_COUNTERS OFF) build's hot code. */
 typedef struct cdb_perf_counters {
-    uint64_t key_build_bytes;  /* bytes written building a key (cdb_key put_rank/put_escaped) */
-    uint64_t key_cmp_bytes;    /* bytes compared in cdb_key_compare */
-    uint64_t pager_node_loads; /* anchor-map nodes loaded from storage (cdb_pager load_node) */
-    uint64_t pager_key_cmps;   /* node-cache comparisons in the resolve path (cdb_pager find_node) */
+    uint64_t key_build_bytes;     /* bytes written building a key (cdb_key) */
+    uint64_t key_cmp_bytes;       /* bytes compared in cdb_key_compare */
+    uint64_t pager_node_loads;    /* anchor-map nodes loaded in resolve (load_node) */
+    uint64_t pager_key_cmps;      /* node-cache comparisons in resolve (find_node) */
+    uint64_t index_scan_nodes;    /* B+tree nodes descended/crossed in a scan */
+    uint64_t index_scan_cmps;     /* key comparisons in a scan's seek + next */
+    uint64_t commit_node_flushes; /* dirty anchor nodes flushed at commit (flush_node) */
+    uint64_t commit_page_seals;   /* pages sealed on the write/commit path (pager_seal_page) */
 } cdb_perf_counters;
 
 #ifdef CDB_PERF_COUNTERS

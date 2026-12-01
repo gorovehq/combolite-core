@@ -35,6 +35,7 @@ int main(void)
 #include <string.h>
 
 #include "cdb_faultdev.h"
+#include "cdb_index.h"
 #include "cdb_key.h"
 #include "cdb_pager.h"
 
@@ -54,6 +55,93 @@ static cdb_pager_node pager_nodes[NODES];
 static cdb_free_extent pager_free_list[2048];
 static cdb_pager_config pager_cfg;
 static uint8_t read_buf[PAGE];
+
+/* --- index + commit fixtures (#113 slice 2) --- */
+#define IDX_NODES 24u
+#define IDX_KEYS 96u
+#define IDX_KLEN 6u
+
+static uint8_t idev_current[DEV_CAP], idev_durable[DEV_CAP], idev_log_data[DEV_CAP];
+static cdb_fault_record idev_log[4096];
+static cdb_faultdev ifdev;
+static cdb_storage istorage;
+
+static uint8_t iarena[IDX_NODES * 2u * PAGE + 2u * PAGE];
+static cdb_pager_node inodes[IDX_NODES];
+static cdb_free_extent ifree_list[4096];
+static cdb_pager_config icfg;
+static uint8_t iwork_bytes[16384];
+static cdb_index_entry iwork_entries[512];
+static cdb_index_work iwork;
+static uint8_t icursor[PAGE];
+static uint8_t iscan_key[64], iscan_val[64];
+static uint8_t ikey[IDX_KEYS][IDX_KLEN];
+
+static void index_key(unsigned i)
+{
+    ikey[i][0] = 0xA0u;
+    ikey[i][1] = (uint8_t)((i >> 24) & 0xFFu);
+    ikey[i][2] = (uint8_t)((i >> 16) & 0xFFu);
+    ikey[i][3] = (uint8_t)((i >> 8) & 0xFFu);
+    ikey[i][4] = (uint8_t)(i & 0xFFu);
+    ikey[i][5] = 0u;
+}
+
+/* Builds a fresh index pager and a unique index of IDX_KEYS short keys, committed. */
+static cdb_status index_build(cdb_pager *p, cdb_index *ix)
+{
+    cdb_faultdev_config fc;
+    cdb_header h;
+    unsigned i;
+    cdb_status s;
+
+    memset(&fc, 0, sizeof fc);
+    fc.current = idev_current;
+    fc.durable = idev_durable;
+    fc.capacity = DEV_CAP;
+    fc.log = idev_log;
+    fc.log_cap = sizeof idev_log / sizeof idev_log[0];
+    fc.log_data = idev_log_data;
+    fc.log_data_cap = DEV_CAP;
+    fc.geometry.program_unit = 1;
+    if ((s = cdb_faultdev_init(&ifdev, &fc, &istorage)) != CDB_OK)
+        return s;
+
+    memset(&icfg, 0, sizeof icfg);
+    icfg.arena = iarena;
+    icfg.arena_size = sizeof iarena;
+    icfg.nodes = inodes;
+    icfg.node_cap = IDX_NODES;
+    icfg.free_list = ifree_list;
+    icfg.free_cap = sizeof ifree_list / sizeof ifree_list[0];
+
+    memset(&h, 0, sizeof h);
+    h.order = CDB_ORDER_LITTLE;
+    h.layout_flags = CDB_LAYOUT_ADDR64;
+    h.default_page_log2 = (uint8_t)PAGE_LOG2;
+    for (i = 0; i < 16; i++)
+        h.db_id[i] = (uint8_t)(i * 29);
+    if ((s = cdb_pager_create(p, &istorage, &icfg, &h)) != CDB_OK)
+        return s;
+
+    iwork.bytes = iwork_bytes;
+    iwork.bytes_size = sizeof iwork_bytes;
+    iwork.entries = iwork_entries;
+    iwork.entries_cap = 512u;
+    if ((s = cdb_index_create(ix, p, 1u, CDB_INDEX_FLAG_UNIQUE, &iwork)) != CDB_OK)
+        return s;
+
+    for (i = 0; i < IDX_KEYS; i++) {
+        uint8_t val[4] = {0, 0, 0, 0};
+        index_key(i);
+        val[0] = (uint8_t)(i & 0xFFu);
+        if ((s = cdb_index_put(ix, ikey[i], IDX_KLEN, val, sizeof val)) != CDB_OK)
+            return s;
+        if ((i % 32u) == 31u && (s = cdb_pager_commit(p)) != CDB_OK)
+            return s;
+    }
+    return cdb_pager_commit(p);
+}
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -201,12 +289,151 @@ static void test_cdb_pager_resolve_counters(void)
     TEST_ASSERT_EQUAL_UINT64(cmps1, cmps2);
 }
 
+/* AC2 (#113): a cursor range scan (seek + next) increments the index-scan
+ * node and comparison counters to non-zero deterministic values; reset zeroes
+ * them, and a second identical scan reproduces the counts exactly. */
+static void test_cdb_index_scan_counters_count_and_reset(void)
+{
+    cdb_pager p;
+    cdb_index ix;
+    cdb_index_cursor cur;
+    uint64_t nodes1, cmps1, nodes2, cmps2;
+    unsigned n;
+    int done = 0;
+    size_t kl, vl;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, index_build(&p, &ix));
+
+    cdb_index_perf_reset();
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_nodes);
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_cmps);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_seek(&cur, &ix, icursor, iscan_key, 0));
+    for (n = 0; n < 64u; n++) {
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_next(&cur, iscan_key, sizeof iscan_key, &kl,
+                                                     iscan_val, sizeof iscan_val, &vl, &done));
+        if (done)
+            break;
+    }
+    nodes1 = cdb_index_perf_read()->index_scan_nodes;
+    cmps1 = cdb_index_perf_read()->index_scan_cmps;
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, nodes1);
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, cmps1);
+
+    cdb_index_perf_reset();
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_nodes);
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_cmps);
+
+    /* Same scan over the same (committed) tree -> identical counts: the scan
+     * oracle is deterministic and reproducible. */
+    done = 0;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_seek(&cur, &ix, icursor, iscan_key, 0));
+    for (n = 0; n < 64u; n++) {
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_next(&cur, iscan_key, sizeof iscan_key, &kl,
+                                                     iscan_val, sizeof iscan_val, &vl, &done));
+        if (done)
+            break;
+    }
+    nodes2 = cdb_index_perf_read()->index_scan_nodes;
+    cmps2 = cdb_index_perf_read()->index_scan_cmps;
+    TEST_ASSERT_EQUAL_UINT64(nodes1, nodes2);
+    TEST_ASSERT_EQUAL_UINT64(cmps1, cmps2);
+}
+
+/* AC3 (#113): put/get leave the scan counters at zero -- only the seek+next
+ * scan path increments them (the scan-active flag isolates them). */
+static void test_index_scan_counters_scan_path_only(void)
+{
+    cdb_pager p;
+    cdb_index ix;
+    cdb_index_cursor cur;
+    uint8_t val[4] = {7, 0, 0, 0};
+    uint8_t out[8];
+    size_t vl;
+    int found = 0, done = 0;
+    size_t kl;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, index_build(&p, &ix));
+    cdb_index_perf_reset();
+
+    /* A put and a get drive descend()/child_slot_inplace()/lower_bound() too, but
+     * the scan-active flag is only raised inside cdb_index_seek -- so neither
+     * touches the scan counters. */
+    index_key(5);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_put(&ix, ikey[5], IDX_KLEN, val, sizeof val));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_index_get(&ix, ikey[5], IDX_KLEN, out, sizeof out, &vl, &found));
+    TEST_ASSERT_EQUAL_INT(1, found);
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_nodes);
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_index_perf_read()->index_scan_cmps);
+
+    /* Now a scan does increment them. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_seek(&cur, &ix, icursor, iscan_key, 0));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_next(&cur, iscan_key, sizeof iscan_key, &kl, iscan_val,
+                                                 sizeof iscan_val, &vl, &done));
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, cdb_index_perf_read()->index_scan_nodes);
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, cdb_index_perf_read()->index_scan_cmps);
+}
+
+/* AC4 (#113): staging dirty pages and committing increments the commit flush +
+ * seal counters to non-zero; reset isolates the snapshot, and an identical
+ * fresh commit reproduces the counts exactly. */
+static void test_cdb_pager_commit_counters(void)
+{
+    cdb_pager p;
+    cdb_index ix;
+    cdb_page_header tmpl;
+    uint64_t flushes1, seals1, flushes2, seals2;
+    unsigned i;
+
+    memset(&tmpl, 0, sizeof tmpl);
+    tmpl.type = CDB_PAGE_TYPE_DATA_TEST;
+    tmpl.store_id = 1;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, index_build(&p, &ix));
+    cdb_pager_perf_reset();
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_pager_perf_read()->commit_node_flushes);
+    TEST_ASSERT_EQUAL_UINT64(0u, cdb_pager_perf_read()->commit_page_seals);
+
+    for (i = 0; i < 16u; i++) {
+        uint64_t lid;
+        uint8_t body[16];
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_alloc(&p, &lid));
+        memset(body, (int)(i & 0xFFu), sizeof body);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&p, lid, &tmpl, body, sizeof body));
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_commit(&p));
+    flushes1 = cdb_pager_perf_read()->commit_node_flushes;
+    seals1 = cdb_pager_perf_read()->commit_page_seals;
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, flushes1);
+    TEST_ASSERT_GREATER_THAN_UINT64(0u, seals1);
+
+    /* A freshly rebuilt tree + the identical staged writes reproduce the counts. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, index_build(&p, &ix));
+    cdb_pager_perf_reset();
+    for (i = 0; i < 16u; i++) {
+        uint64_t lid;
+        uint8_t body[16];
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_alloc(&p, &lid));
+        memset(body, (int)(i & 0xFFu), sizeof body);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&p, lid, &tmpl, body, sizeof body));
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_commit(&p));
+    flushes2 = cdb_pager_perf_read()->commit_node_flushes;
+    seals2 = cdb_pager_perf_read()->commit_page_seals;
+    TEST_ASSERT_EQUAL_UINT64(flushes1, flushes2);
+    TEST_ASSERT_EQUAL_UINT64(seals1, seals2);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_counters_absent_when_flag_off);
     RUN_TEST(test_cdb_key_counters_count_and_reset);
     RUN_TEST(test_cdb_pager_resolve_counters);
+    RUN_TEST(test_cdb_index_scan_counters_count_and_reset);
+    RUN_TEST(test_index_scan_counters_scan_path_only);
+    RUN_TEST(test_cdb_pager_commit_counters);
     return UNITY_END();
 }
 

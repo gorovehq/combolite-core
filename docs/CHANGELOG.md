@@ -13,6 +13,12 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Performance-regression gate — slice 2 (#113).** Extends the Speed-tenet work-metric gate to two
+  more critical paths: the cdb_index B+tree range scan (`index_scan_nodes`, `index_scan_cmps`) and the
+  cdb_pager commit path (`commit_node_flushes`, `commit_page_seals`) — eight deterministic work metrics
+  over four paths now. Same discipline: counted work blocks, wall-clock advisory, `CDB_PERF_COUNTERS`
+  OFF ships with zero overhead. Chaos lever proves red→green on each new path.
+
 - **Speed-tenet performance-regression gate — slice 1 (#107).** Deterministic work-metric
   gate on the key-build/compare and pager-resolve hot paths. `CDB_PERF_COUNTERS` (OFF by
   default — zero added instructions in the shipped/embeddable build) instruments `cdb_key`

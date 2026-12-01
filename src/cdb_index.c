@@ -24,6 +24,26 @@
 #include "cdb_key.h"
 #include "cdb_overflow.h"
 #include "cdb_varint.h"
+#include "cdb_perf.h"
+
+#ifdef CDB_PERF_COUNTERS
+#include <stdlib.h> /* getenv: index-path chaos lever (bench/gate only) */
+/* TU-local work counters for the cdb_index range-scan path (#113 slice 2). The
+ * scan-active flag gates the shared descend()/comparator counters so put/get/
+ * delete leave them at zero (ADR-A). Present only under the bench/gate flag. */
+static cdb_perf_counters g_index_pc;
+static int g_index_scan;
+
+const cdb_perf_counters *cdb_index_perf_read(void)
+{
+    return &g_index_pc;
+}
+
+void cdb_index_perf_reset(void)
+{
+    memset(&g_index_pc, 0, sizeof g_index_pc);
+}
+#endif
 
 /* Node payload (spec 14.8.2): level, flags, key count, prefix length, offset
  * of the entry heap; then the shared prefix, the slot directory (2-byte entry
@@ -311,6 +331,10 @@ static int key_compare_split(const uint8_t *pfx, size_t plen, const uint8_t *sfx
     size_t alen = plen + slen;
     size_t blen = klen;
     size_t n = alen < blen ? alen : blen;
+#ifdef CDB_PERF_COUNTERS
+    if (g_index_scan)
+        CDB_PERF_INC(&g_index_pc, index_scan_cmps, 1); /* #113: one scan-path comparison */
+#endif
     size_t n_pfx = n < plen ? n : plen;
 
     if (n_pfx > 0) {
@@ -378,6 +402,10 @@ static size_t lower_bound(cdb_index *ix, const node *n, const uint8_t *key, size
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         const cdb_index_entry *e = &ix->w.entries[mid];
+#ifdef CDB_PERF_COUNTERS
+        if (g_index_scan)
+            CDB_PERF_INC(&g_index_pc, index_scan_cmps, 1); /* #113: one scan-path leaf comparison */
+#endif
         if (cdb_key_compare(ent_key(ix, e), e->klen, key, klen) < 0)
             lo = mid + 1;
         else
@@ -659,6 +687,10 @@ static cdb_status descend(cdb_index *ix, const uint8_t *key, size_t klen, path *
         if ((s = read_node(ix, lid, w_page(ix), &v)) != CDB_OK)
             return s;
         pt->lid[pt->depth] = lid;
+#ifdef CDB_PERF_COUNTERS
+        if (g_index_scan)
+            CDB_PERF_INC(&g_index_pc, index_scan_nodes, 1); /* #113: one node visited in descend */
+#endif
         if (v.level == 0) {
             pt->depth++;
             return expand(ix, lid, leaf);
@@ -1023,8 +1055,15 @@ cdb_status cdb_index_seek(cdb_index_cursor *c, cdb_index *ix, uint8_t *page, con
     memset(c, 0, sizeof *c);
     c->ix = ix;
     c->page = page;
-    if ((s = descend(ix, key, klen, &pt, &leaf)) != CDB_OK)
+#ifdef CDB_PERF_COUNTERS
+    g_index_scan = 1; /* #113: count descend()+comparator work as scan work (ADR-A) */
+#endif
+    if ((s = descend(ix, key, klen, &pt, &leaf)) != CDB_OK) {
+#ifdef CDB_PERF_COUNTERS
+        g_index_scan = 0;
+#endif
         return s;
+    }
     c->depth = pt.depth;
     for (i = 0; i < pt.depth; i++) {
         c->lid[i] = pt.lid[i];
@@ -1033,6 +1072,11 @@ cdb_status cdb_index_seek(cdb_index_cursor *c, cdb_index *ix, uint8_t *page, con
     /* In the leaf, start at the first key >= key. This may be one past the
      * last entry, in which case the first next() moves on to the next leaf. */
     c->slot[pt.depth - 1] = (uint32_t)lower_bound(ix, &leaf, key, klen);
+#ifdef CDB_PERF_COUNTERS
+    if (getenv("CDB_PERF_CHAOS") != NULL)
+        CDB_PERF_INC(&g_index_pc, index_scan_cmps, 1); /* chaos: inflate scan work -> gate RED */
+    g_index_scan = 0;
+#endif
     return CDB_OK;
 }
 
@@ -1091,6 +1135,9 @@ cdb_status cdb_index_next(cdb_index_cursor *c, uint8_t *key, size_t kcap, size_t
             if ((s = read_node(c->ix, c->lid[c->depth - 1], c->page, &v)) != CDB_OK)
                 return s;
             if (++c->slot[c->depth - 1] < v.count) {
+#ifdef CDB_PERF_COUNTERS
+                CDB_PERF_INC(&g_index_pc, index_scan_nodes, 1); /* #113: leaf-cross node step */
+#endif
                 if ((s = leftmost(c)) != CDB_OK)
                     return s;
                 break;

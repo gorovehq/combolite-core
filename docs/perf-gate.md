@@ -101,3 +101,18 @@ the hold **for this project, by name** (never bulk-enable), re-enable it by addi
 the intended `on:` triggers and removing the `if: ${{ false }}` guard — see the
 header of that workflow file — and make it a required status check so a regression
 blocks merge.
+
+## Slice 2 (#113) — index range scan + commit path
+
+Slice 2 extends the gate to two more budgeted critical paths, for **eight** work metrics total:
+
+| path | metrics |
+|---|---|
+| cdb_index B+tree range scan (seek + next) | `index_scan_nodes`, `index_scan_cmps` |
+| cdb_pager commit (flush + seal) | `commit_node_flushes`, `commit_page_seals` |
+
+The index counters are driven only by `cdb_index_seek` + `cdb_index_next` (a TU-local scan-active flag
+gates the shared `descend()`/comparator, so `put`/`get`/`delete` leave them at zero). The commit
+counters reuse the pager counter struct, isolated by `cdb_pager_perf_reset()` between the resolve and
+commit bench workloads. `CDB_PERF_CHAOS` inflates one metric on each new path, so the gate's red→green
+proof covers all four paths. The gate scripts and baseline mechanics are unchanged from slice 1.

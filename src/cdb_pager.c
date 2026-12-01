@@ -31,6 +31,7 @@
 #include "cdb_perf.h"
 
 #ifdef CDB_PERF_COUNTERS
+#include <stdlib.h> /* getenv: commit-path chaos lever (bench/gate only) */
 /* TU-local work counters for the cdb_pager logical->physical resolve path (#107
  * slice 1). Caller-/TU-owned POD, no heap; present only under the bench/gate flag. */
 static cdb_perf_counters g_pager_pc;
@@ -795,6 +796,7 @@ static cdb_status pager_seal_span(cdb_pager *p, uint8_t *buf, cdb_page_header *h
  * behaviour, so the single-page path is unchanged (AC12). */
 static cdb_status pager_seal_page(cdb_pager *p, uint8_t *buf, cdb_page_header *h, int overlay)
 {
+    CDB_PERF_INC(&g_pager_pc, commit_page_seals, 1); /* #113: one page sealed on the write path */
     return pager_seal_span(p, buf, h, overlay, p->page_size);
 }
 
@@ -2418,6 +2420,12 @@ static cdb_status flush_node(cdb_pager *p, cdb_pager_node *n, uint64_t new_p, ui
     int root = node_is_root(p, n->level, n->number);
     cdb_page_header h;
     cdb_status s;
+
+#ifdef CDB_PERF_COUNTERS
+    CDB_PERF_INC(&g_pager_pc, commit_node_flushes, 1); /* #113: one dirty node flushed */
+    if (getenv("CDB_PERF_CHAOS") != NULL)
+        CDB_PERF_INC(&g_pager_pc, commit_node_flushes, 1); /* chaos: inflate commit work -> RED */
+#endif
 
     /* The root carries the allocation counter and the free-list chain roots
      * (spec 14.7.6); refresh them in both copies. */
