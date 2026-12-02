@@ -1,6 +1,6 @@
 # ADR-0013: Coordinator slot-format epic — held-ID ranges, dynamic slots, Step-6 primary election
 
-- **Status:** Accepted — **design pass only; no product code, no tests in this ADR.**
+- **Status:** Accepted — **COMPLETE.** C1 (held-ID ranges), C2 (dynamic slots), and C3 (Step-6 primary election) are all implemented, tested, and merged; both reviewer changes (in-memory `nslots` on re-election; non-blocking rank delay) landed in C3. The coordinator-slot-format epic (#67) is done.
 - **Date:** 2026-12-01
 - **Supersedes / Superseded by:** supersedes the **open** decisions of `docs/dev/plan-step6-coord-primary.md` (D4 + reviewer changes 1–2); that plan's decided content (D1–D3) is folded in here. — for forward refs.
 - **Issues:** #67 (this epic), #42 (the deferred `CDB_COORD_MAX` note).

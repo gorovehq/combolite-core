@@ -25,7 +25,20 @@
 /* "\x89CDBCRD\n" (spec 14.5.2). */
 static const uint8_t coord_magic[8] = {0x89, 0x43, 0x44, 0x42, 0x43, 0x52, 0x44, 0x0A};
 
+/* "\x89CDBPRI\n": the coord/primary election record (ADR-0013 C3, spec 14.5.1). */
+static const uint8_t coord_primary_magic[8] = {0x89, 0x43, 0x44, 0x42, 0x50, 0x52, 0x49, 0x0A};
+
 #define COORD_EPOCH 3u /* held-ID ranges (ADR-0013 C1; was 2: blocks) */
+
+/* coord/primary on-disk offsets (ADR-0013 C3, spec 14.5.1). */
+#define COORD_PRI_SLOT_OFF 10u
+#define COORD_PRI_NSLOTS_OFF 12u
+#define COORD_PRI_RESV1_OFF 14u /* [14,16): reserved, must be zero */
+#define COORD_PRI_DBID_OFF 16u
+#define COORD_PRI_SESSION_OFF 32u
+#define COORD_PRI_RESV2_OFF 48u /* [48,508): reserved, must be zero */
+#define COORD_PRI_CRC_OFF 508u  /* CRC32C over [0,508) */
+#define COORD_PRIMARY_NAME "primary"
 
 /* Held-ID range array on-disk layout (ADR-0013 C1, spec 14.5.2). nranges is one
  * byte at COORD_NRANGES_OFF; then nranges entries of COORD_RANGE_STRIDE bytes
@@ -313,6 +326,43 @@ cdb_status cdb_coord_decode(const uint8_t *h, cdb_byte_order order, cdb_coord_re
     }
     if (!ranges_canonical(r))
         return CDB_E_MALFORMED;
+    return CDB_OK;
+}
+
+void cdb_coord_primary_encode(const cdb_coord_primary_rec *r, cdb_byte_order order, uint8_t *h)
+{
+    memset(h, 0, CDB_COORD_HALF);
+    memcpy(h, coord_primary_magic, sizeof coord_primary_magic);
+    h[8] = (uint8_t)order;
+    h[9] = (uint8_t)CDB_COORD_PRIMARY_EPOCH;
+    cdb_store_u16(h + COORD_PRI_SLOT_OFF, r->slot, order);
+    cdb_store_u16(h + COORD_PRI_NSLOTS_OFF, r->nslots, order);
+    memcpy(h + COORD_PRI_DBID_OFF, r->db_id, 16);
+    memcpy(h + COORD_PRI_SESSION_OFF, r->session, 16);
+    cdb_store_u32(h + COORD_PRI_CRC_OFF, cdb_crc32c(h, COORD_PRI_CRC_OFF), order);
+}
+
+cdb_status cdb_coord_primary_decode(const uint8_t *h, cdb_byte_order order,
+                                    cdb_coord_primary_rec *r)
+{
+    /* A wrong magic, byte order, epoch or CRC is torn/missing to the reader,
+     * mapped to CDB_E_CORRUPT (ADR-0013 C3: the epoch is a fixed 1, so an
+     * unexpected epoch is torn, not UNSUPPORTED). */
+    if (memcmp(h, coord_primary_magic, sizeof coord_primary_magic) != 0 || h[8] != (uint8_t)order
+        || h[9] != (uint8_t)CDB_COORD_PRIMARY_EPOCH)
+        return CDB_E_CORRUPT;
+    if (cdb_load_u32(h + COORD_PRI_CRC_OFF, order) != cdb_crc32c(h, COORD_PRI_CRC_OFF))
+        return CDB_E_CORRUPT;
+    /* Every reserved byte must be zero: a forged/garbage record with a valid CRC
+     * is still rejected fail-closed (spec 14.6.5). */
+    if (!zero(h, COORD_PRI_RESV1_OFF, COORD_PRI_DBID_OFF)
+        || !zero(h, COORD_PRI_RESV2_OFF, COORD_PRI_CRC_OFF))
+        return CDB_E_MALFORMED;
+    memset(r, 0, sizeof *r);
+    r->slot = cdb_load_u16(h + COORD_PRI_SLOT_OFF, order);
+    r->nslots = cdb_load_u16(h + COORD_PRI_NSLOTS_OFF, order);
+    memcpy(r->db_id, h + COORD_PRI_DBID_OFF, 16);
+    memcpy(r->session, h + COORD_PRI_SESSION_OFF, 16);
     return CDB_OK;
 }
 
@@ -745,8 +795,10 @@ static cdb_status scan(cdb_coord *c)
             c->live_others++;
             if (r.pinned != 0 && (c->min_pin == 0 || r.pinned < c->min_pin))
                 c->min_pin = r.pinned;
-            if (r.role == CDB_COORD_PRIMARY && c->primary < 0)
+            if (r.role == CDB_COORD_PRIMARY && c->primary < 0) {
                 c->primary = (int)s;
+                c->primary_slot = s; /* a subordinate's view of the live primary (C3) */
+            }
         }
     }
     /* Lobby files live for one settle interval; one that is long stale on
@@ -909,6 +961,159 @@ static void unlock(cdb_coord *c, cdb_lock **l)
     }
 }
 
+/* -------------------------------------------------------- coord/primary (ADR-0013 C3) */
+
+static void primary_path(const cdb_coord *c, char *out)
+{
+    snprintf(out, CDB_COORD_PATH, "%s/" COORD_PRIMARY_NAME, c->dir);
+}
+
+/* Takes coord/primary's lock exclusively without waiting (ADR-0013 C3): CDB_OK
+ * and c->primary_lock set when this coordinator now holds it (so it is the
+ * primary), CDB_E_BUSY when a live primary holds it. The primary keeps the lock
+ * for the session; a subordinate test-locks it only to re-elect. */
+static cdb_status take_primary(cdb_coord *c)
+{
+    char path[CDB_COORD_PATH];
+    primary_path(c, path);
+    return c->env.ops->lock_open(c->env.ctx, path, 1, &c->primary_lock);
+}
+
+/* Reads coord/primary once. *have is 1 only for a valid record of this database
+ * (magic/order/epoch/CRC ok and db_id matches); a torn, missing, foreign or
+ * malformed record is *have 0 -- torn/missing to the reader (fail-closed). A
+ * decode that returns CDB_E_MALFORMED (valid CRC, nonzero reserved) is surfaced
+ * so a forged record is not silently treated as merely absent. */
+static cdb_status read_primary_once(cdb_coord *c, cdb_coord_primary_rec *r, int *have)
+{
+    uint8_t h[CDB_COORD_HALF];
+    char path[CDB_COORD_PATH];
+    cdb_storage st;
+    cdb_status s, d;
+
+    *have = 0;
+    primary_path(c, path);
+    s = c->env.ops->open(c->env.ctx, path, CDB_ENV_READONLY, &st);
+    if (s == CDB_E_NOT_FOUND)
+        return CDB_OK;
+    if (s != CDB_OK)
+        return s;
+    if (cdb_storage_read(&st, 0, h, sizeof h) != CDB_OK) {
+        cdb_storage_close(&st);
+        return CDB_OK; /* short/torn read: treated as missing */
+    }
+    cdb_storage_close(&st);
+    d = cdb_coord_primary_decode(h, c->order, r);
+    if (d == CDB_E_MALFORMED)
+        return CDB_E_MALFORMED;
+    if (d != CDB_OK || memcmp(r->db_id, c->me.db_id, 16) != 0)
+        return CDB_OK; /* torn/missing/foreign */
+    *have = 1;
+    return CDB_OK;
+}
+
+/* Reads coord/primary while the lock is held by a live primary (it may be
+ * mid-rewrite): re-reads each settle interval up to the dead timeout, then
+ * CDB_E_BUSY (D3). *have is 1 and r filled on a valid record. CDB_E_MALFORMED
+ * if the record is forged (nonzero reserved). */
+static cdb_status read_primary_wait(cdb_coord *c, cdb_coord_primary_rec *r, int *have)
+{
+    int64_t start = mono_now(c);
+    cdb_status s;
+    for (;;) {
+        if ((s = read_primary_once(c, r, have)) != CDB_OK)
+            return s; /* CDB_E_MALFORMED or an IO error */
+        if (*have)
+            return CDB_OK;
+        if (!c->have_mono || mono_now(c) - start >= dead_ns(c))
+            return CDB_E_BUSY;
+        pause_for(c, c->cfg.settle_ns);
+    }
+}
+
+/* Writes this coordinator's coord/primary record in place and syncs it, then
+ * syncs the coord directory (ADR-0013 C3). Reviewer change 1: the record always
+ * carries the in-memory nslots this coordinator adopted at join -- never a value
+ * read back from the (possibly torn) record -- so the count never changes while
+ * the store is in use (spec 5.2, invariant I1). In lock mode the primary holds
+ * primary_lock while writing; in fallback it writes unlocked (D2). */
+static cdb_status write_primary(cdb_coord *c)
+{
+    uint8_t h[CDB_COORD_HALF];
+    cdb_coord_primary_rec r;
+    char path[CDB_COORD_PATH];
+    cdb_storage st;
+    cdb_status s;
+
+    memset(&r, 0, sizeof r);
+    r.slot = c->me.slot;
+    r.nslots = (uint16_t)c->nslots; /* in-memory nslots (reviewer change 1) */
+    memcpy(r.db_id, c->me.db_id, 16);
+    memcpy(r.session, c->me.session, 16);
+    cdb_coord_primary_encode(&r, c->order, h);
+    primary_path(c, path);
+    if ((s = c->env.ops->open(c->env.ctx, path, CDB_ENV_CREATE, &st)) != CDB_OK)
+        return s;
+    s = cdb_storage_program(&st, 0, h, sizeof h);
+    if (s == CDB_OK)
+        s = cdb_storage_sync(&st);
+    cdb_storage_close(&st);
+    if (s != CDB_OK)
+        return s;
+    c->primary_slot = c->me.slot;
+    return c->env.ops->sync_dir(c->env.ctx, c->dir);
+}
+
+/* Removes coord/primary (the last close under hold_all). Idempotent: a missing
+ * file is not an error. */
+static cdb_status remove_primary(cdb_coord *c)
+{
+    char path[CDB_COORD_PATH];
+    cdb_status s;
+    primary_path(c, path);
+    s = c->env.ops->remove(c->env.ctx, path);
+    return (s == CDB_E_NOT_FOUND) ? CDB_OK : s;
+}
+
+/* Whether any listed slot file's lock is currently held (its owner is alive,
+ * spec 5.8): probes only the slots that have a file, never 0..cap (no open
+ * storm). Lock mode only (the caller checks use_locks). Used at join to tell a
+ * re-election (a dead primary but live subordinates -> keep the count) from a
+ * fresh sizing (nobody alive). */
+static cdb_status any_live_slot(cdb_coord *c, int *alive)
+{
+    struct names n;
+    uint8_t lbm[(CDB_COORD_SLOTS_MAX + 7u)
+                / 8u]; /* local file set; the engine's bitmap is left alone */
+    char path[CDB_COORD_PATH];
+    unsigned s;
+    cdb_status st;
+
+    *alive = 0;
+    memset(&n, 0, sizeof n);
+    n.bm = lbm;
+    n.cap = CDB_COORD_SLOTS_MAX;
+    memset(lbm, 0, sizeof lbm);
+    if (c->env.ops->list != NULL
+        && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
+        return st;
+    for (s = 0; s < n.hi && !*alive; s++) {
+        cdb_lock *l;
+        if (!bm_test(lbm, s))
+            continue;
+        slot_path(c, s, path);
+        st = c->env.ops->lock_open(c->env.ctx, path, 1, &l);
+        if (st == CDB_E_BUSY) {
+            *alive = 1;
+        } else if (st == CDB_OK) {
+            c->env.ops->lock_close(c->env.ctx, l);
+        } else {
+            return st;
+        }
+    }
+    return CDB_OK;
+}
+
 /* Takes coord/lock shared, so no process removes the working directory while
  * this one joins (spec 5.9.5). A process removing it holds the lock
  * exclusively for a moment, and may have removed the folder: this waits it
@@ -1050,10 +1255,73 @@ static void make_session(cdb_coord *c)
  * allocates (or validates the caller's) work block for it, binding the slot
  * state into it. Fail-closed on a missing/too-small caller buffer with no env
  * alloc hook: CDB_E_OUT_OF_BUDGET, nothing created (ADR-0013 C2 D1). */
+/* Sizes the slot count from coord/primary and the listing (ADR-0013 C2/C3). hi
+ * is one past the highest slot with a file (== highest-slot + 1). With the lock
+ * hook: try coord/primary exclusive -- BUSY (a live primary holds it) adopts the
+ * record's nslots, keeping primary_lock NULL (subordinate); got it (no live
+ * primary) keeps primary_lock and, with a valid old record, keeps the count when
+ * a slot is still live (re-election) or sizes fresh when nobody is (rewriting
+ * later). Fallback adopts a valid record's count unlocked. Fail-closed: a record
+ * whose nslots < hi is CDB_E_CORRUPT; a forged record (nonzero reserved, valid
+ * CRC) is CDB_E_MALFORMED; a torn/missing record while the lock is held waits to
+ * the dead timeout then CDB_E_BUSY. On any error the primary_lock, if taken, is
+ * released (nothing is left half-held). */
+static cdb_status size_primary(cdb_coord *c, unsigned hi, unsigned base, unsigned *out)
+{
+    cdb_coord_primary_rec pr;
+    cdb_status st;
+    int have;
+
+    *out = base;
+    c->primary_slot = CDB_COORD_NO_PRIMARY;
+    if (!c->use_locks) {
+        if ((st = read_primary_once(c, &pr, &have)) != CDB_OK)
+            return st; /* CDB_E_MALFORMED on a forged record */
+        if (have) {
+            if (pr.nslots < hi)
+                return CDB_E_CORRUPT;
+            *out = pr.nslots; /* adopt; trusted while its slot heartbeats (D2) */
+            c->primary_slot = pr.slot;
+        }
+        return CDB_OK;
+    }
+    st = take_primary(c);
+    if (st == CDB_E_BUSY) {
+        /* a live primary holds the lock: adopt its count (wait out a mid-rewrite) */
+        if ((st = read_primary_wait(c, &pr, &have)) != CDB_OK)
+            return st;
+        if (pr.nslots < hi)
+            return CDB_E_CORRUPT;
+        *out = pr.nslots;
+        c->primary_slot = pr.slot;
+        return CDB_OK;
+    }
+    if (st != CDB_OK)
+        return st;
+    /* We hold coord/primary exclusively: no live primary holds it. */
+    if ((st = read_primary_once(c, &pr, &have)) != CDB_OK) {
+        unlock(c, &c->primary_lock);
+        return st; /* a forged record fails closed even though we could overwrite it */
+    }
+    if (have) {
+        int alive;
+        if (pr.nslots < hi) {
+            unlock(c, &c->primary_lock);
+            return CDB_E_CORRUPT;
+        }
+        if ((st = any_live_slot(c, &alive)) != CDB_OK) {
+            unlock(c, &c->primary_lock);
+            return st;
+        }
+        *out = alive ? pr.nslots : base; /* keep the count iff a slot is still live */
+    }
+    return CDB_OK; /* primary_lock kept: the join tail makes this coordinator primary */
+}
+
 static cdb_status coord_size_and_alloc(cdb_coord *c, void *work, size_t work_size)
 {
     struct names n;
-    unsigned nslots;
+    unsigned hi, base, nslots;
     size_t need;
     cdb_status st;
 
@@ -1062,7 +1330,14 @@ static cdb_status coord_size_and_alloc(cdb_coord *c, void *work, size_t work_siz
     if (c->env.ops->list != NULL
         && (st = c->env.ops->list(c->env.ctx, c->dir, on_name, &n)) != CDB_OK)
         return st;
-    nslots = c->cfg.max_coords > n.hi ? c->cfg.max_coords : n.hi;
+    hi = n.hi;
+    base = c->cfg.max_coords > hi ? c->cfg.max_coords : hi;
+    if (base == 0)
+        base = 1;
+    if (base > CDB_COORD_SLOTS_MAX)
+        base = CDB_COORD_SLOTS_MAX;
+    if ((st = size_primary(c, hi, base, &nslots)) != CDB_OK)
+        return st;
     if (nslots == 0)
         nslots = 1;
     if (nslots > CDB_COORD_SLOTS_MAX)
@@ -1073,15 +1348,43 @@ static cdb_status coord_size_and_alloc(cdb_coord *c, void *work, size_t work_siz
         c->work_owned = 0; /* caller-owned (or db-embedded): never freed by the core */
     } else if (c->env.ops->alloc != NULL && c->env.ops->free != NULL) {
         work = c->env.ops->alloc(c->env.ctx, need); /* host fallback / buffer too small */
-        if (work == NULL)
+        if (work == NULL) {
+            unlock(c, &c->primary_lock);
             return CDB_E_OUT_OF_BUDGET;
+        }
         c->work_owned = 1;
     } else {
+        unlock(c, &c->primary_lock);
         return CDB_E_OUT_OF_BUDGET; /* mcu / no alloc hook: a big-enough buffer is required */
     }
     memset(work, 0, need);
     coord_bind_work(c, work);
     return CDB_OK;
+}
+
+/* Settles this coordinator's role after it has taken a slot, lock mode
+ * (ADR-0013 C3). When size_primary left coord/primary held exclusively, no live
+ * primary exists and this coordinator becomes it: publish role 2 and write
+ * coord/primary with the in-memory nslots (reviewer change 1). Otherwise it is a
+ * subordinate: follow the primary's clock and publish role 1. The authority to
+ * be primary is holding primary_lock (I4) -- never a scan guess -- so two live
+ * coordinators can never both become primary. */
+static cdb_status become_role_lock(cdb_coord *c)
+{
+    cdb_status s;
+    if ((s = scan(c)) != CDB_OK)
+        return s;
+    if (c->primary_lock != NULL) {
+        c->me.role = CDB_COORD_PRIMARY;
+        c->me.req_kind = CDB_COORD_REQ_NONE;
+        c->me.req_time = 0;
+        if ((s = write_half(c)) != CDB_OK)
+            return s;
+        return write_primary(c);
+    }
+    c->me.role = CDB_COORD_SUB;
+    follow_clock(c); /* keep this stamp at or ahead of the primary's (spec 14.5.3) */
+    return write_half(c);
 }
 
 cdb_status cdb_coord_join(cdb_coord *c, const cdb_env *env, const char *dir,
@@ -1127,6 +1430,8 @@ cdb_status cdb_coord_join_work(cdb_coord *c, const cdb_env *env, const char *dir
         c->cfg.settle_ns = DEFAULT_SETTLE_NS;
     c->order = order;
     c->primary = -1;
+    c->primary_slot = CDB_COORD_NO_PRIMARY; /* until a record is read/written (C3) */
+    c->primary_next_try = 0;
     memcpy(c->me.db_id, db_id, 16);
     n = snprintf(c->dir, sizeof c->dir, "%s", dir);
     if (n < 0 || (size_t)n >= sizeof c->dir)
@@ -1166,11 +1471,12 @@ cdb_status cdb_coord_join_work(cdb_coord *c, const cdb_env *env, const char *dir
         s = join_by_lock(c, adoptable, arg);
         unlock(c, &c->dir_lock); /* the slot's lock now keeps the directory */
         if (s != CDB_OK) {
+            unlock(c, &c->primary_lock); /* release coord/primary if size_primary held it */
             coord_free_work(c);
             return s;
         }
         c->joined_at = c->last_beat = mono_now(c);
-        s = elect(c);
+        s = become_role_lock(c);
         c->commit_ready = (c->live_others == 0);
         return s;
     }
@@ -1212,6 +1518,10 @@ cdb_status cdb_coord_join_work(cdb_coord *c, const cdb_env *env, const char *dir
             }
             c->joined_at = c->last_beat = mono_now(c);
             s = elect(c);
+            /* Fallback: the elected primary also writes coord/primary unlocked
+             * (D2); a subordinate adopted its count at size_primary. */
+            if (s == CDB_OK && c->me.role == CDB_COORD_PRIMARY)
+                s = write_primary(c);
             c->commit_ready = (c->live_others == 0);
             return s;
         }
@@ -1247,6 +1557,45 @@ static cdb_status check_still_mine(cdb_coord *c, int64_t now)
     return CDB_OK;
 }
 
+/* The non-blocking rank re-election (ADR-0013 C3 §4), lock mode, on the engine's
+ * thread: a subordinate whose last scan saw no live primary test-locks
+ * coord/primary. BUSY means the old primary still holds it (it lives) -- done.
+ * With the lock, rank = live others with a lower priority value; rank 0 becomes
+ * primary at once, keeping its clock and publishing the in-memory nslots
+ * (reviewer change 1). Rank > 0 releases the lock and records the earliest
+ * next-try time -- it never sleeps here (reviewer change 2), so an application
+ * call is never stalled. */
+static cdb_status reelect_lock(cdb_coord *c, int64_t now)
+{
+    unsigned i, rank = 0;
+    cdb_status s;
+
+    if (c->primary_next_try != 0 && c->have_mono && now < c->primary_next_try)
+        return CDB_OK; /* not yet: checked per beat, never slept */
+    s = take_primary(c);
+    if (s == CDB_E_BUSY) {
+        c->primary_next_try = 0; /* the old primary still holds the lock: it lives */
+        return CDB_OK;
+    }
+    if (s != CDB_OK)
+        return s;
+    for (i = 0; i < c->hi; i++)
+        if (c->peers[i].live && c->peers[i].b.priority < c->me.priority)
+            rank++;
+    if (rank == 0) {
+        c->me.role = CDB_COORD_PRIMARY;
+        c->me.req_kind = CDB_COORD_REQ_NONE;
+        c->me.req_time = 0;
+        c->primary_next_try = 0;
+        if ((s = write_half(c)) != CDB_OK) /* publish role 2; keeps the clock forward */
+            return s;
+        return write_primary(c); /* in-memory nslots, same slot (reviewer change 1) */
+    }
+    unlock(c, &c->primary_lock);
+    c->primary_next_try = now + c->cfg.settle_ns * (int64_t)rank; /* retry later, non-blocking */
+    return CDB_OK;
+}
+
 static cdb_status beat_body(cdb_coord *c, int force)
 {
     int64_t now = mono_now(c);
@@ -1269,10 +1618,19 @@ static cdb_status beat_body(cdb_coord *c, int force)
      * elected: step down; the next election settles it. */
     if (c->me.role == CDB_COORD_PRIMARY && c->primary >= 0) {
         c->me.role = CDB_COORD_SUB;
+        unlock(c, &c->primary_lock); /* no longer primary: give up coord/primary (C3) */
+        c->primary_next_try = 0;
         return write_half(c);
     }
-    if (c->me.role != CDB_COORD_PRIMARY && c->primary < 0)
-        return elect(c);
+    if (c->me.role != CDB_COORD_PRIMARY && c->primary < 0) {
+        if (c->use_locks)
+            return reelect_lock(c, now);
+        s = elect(c); /* fallback: append -> settle -> choose */
+        if (s == CDB_OK && c->me.role == CDB_COORD_PRIMARY)
+            s = write_primary(c); /* the elected primary writes coord/primary unlocked (D2) */
+        return s;
+    }
+    c->primary_next_try = 0; /* a live primary is known again: clear the retry timer */
     follow_clock(c);
     return CDB_OK;
 }
@@ -2054,8 +2412,7 @@ const cdb_coord_peer *cdb_coord_peer_at(const cdb_coord *c, unsigned s)
 
 unsigned cdb_coord_primary_slot(const cdb_coord *c)
 {
-    (void)c; /* C2: no election yet (ADR-0013 C3) */
-    return CDB_COORD_NO_PRIMARY;
+    return c->primary_slot;
 }
 
 int cdb_coord_slot_listed(const cdb_coord *c, unsigned s)
@@ -2089,6 +2446,10 @@ static void release_all_body(cdb_coord *c)
         for (s = 0; s < c->nslots; s++)
             unlock(c, &c->held[s]);
     unlock(c, &c->dir_lock);
+    /* A primary keeps coord/primary's lock for its session (I4); only a
+     * subordinate that took it for cleanup (hold_all) gives it up here (C3). */
+    if (c->me.role != CDB_COORD_PRIMARY)
+        unlock(c, &c->primary_lock);
     c->holding_all = 0;
 }
 
@@ -2140,6 +2501,21 @@ static cdb_status hold_all_body(cdb_coord *c, int dir, int *all)
             return st == CDB_E_BUSY ? CDB_OK : st;
         }
     }
+    /* Own coord/primary too (ADR-0013 C3): a primary already holds it; a
+     * non-primary last-closer takes it now so the last close can remove it.
+     * BUSY means another process is primary/joining -- cannot hold all. */
+    if (c->primary_lock == NULL) {
+        primary_path(c, path);
+        st = c->env.ops->lock_open(c->env.ctx, path, 1, &c->primary_lock);
+        if (st == CDB_E_BUSY) {
+            release_all_body(c);
+            return CDB_OK; /* *all stays 0 */
+        }
+        if (st != CDB_OK) {
+            release_all_body(c);
+            return st;
+        }
+    }
     c->holding_all = 1;
     *all = 1;
     return scan(c); /* every other slot is now known dead */
@@ -2167,12 +2543,26 @@ static cdb_status leave_body(cdb_coord *c)
         return CDB_OK;
     c->joined = 0;
     cdb_storage_close(&c->st);
+    /* Remove coord/primary at the true last close (ADR-0013 C3): under hold_all
+     * (the db close path; remove_dir_lock also removes it), or for a lone primary
+     * leaving directly when no other coordinator is alive. A surviving
+     * subordinate re-elects and rewrites it with its in-memory nslots (reviewer
+     * change 1), so the count is never lost; removing it while a subordinate is
+     * alive would let a new joiner under-size, so it is kept in that case. */
+    if (c->holding_all) {
+        (void)remove_primary(c);
+    } else if (c->primary_lock != NULL) {
+        if (scan(c) == CDB_OK && c->live_others == 0)
+            (void)remove_primary(c);
+    }
     s = c->env.ops->remove(c->env.ctx, c->path);
     if (s == CDB_E_NOT_FOUND)
         s = CDB_OK;
     if (s == CDB_OK)
         s = c->env.ops->sync_dir(c->env.ctx, c->dir);
     unlock(c, &c->slot_lock);
+    unlock(c, &c->primary_lock); /* give up coord/primary (C3) */
+    c->primary_slot = CDB_COORD_NO_PRIMARY;
     coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
     return s;
 }
@@ -2195,6 +2585,8 @@ static cdb_status close_pending_body(cdb_coord *c)
     c->joined = 0;
     cdb_storage_close(&c->st);
     unlock(c, &c->slot_lock);
+    unlock(c, &c->primary_lock); /* a closing primary gives up coord/primary (C3) */
+    c->primary_slot = CDB_COORD_NO_PRIMARY;
     coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
     return CDB_OK;
 }
@@ -2205,6 +2597,10 @@ static cdb_status remove_dir_lock_body(cdb_coord *c)
     cdb_status s;
     if (c->dir_lock == NULL || !c->holding_all)
         return CDB_E_STATE;
+    /* Remove coord/primary before coord/lock so the folders can go (ADR-0013
+     * C3); held exclusively through hold_all, so no joiner is mid-read. */
+    if ((s = remove_primary(c)) != CDB_OK)
+        return s;
     dir_lock_path(c, path);
     if ((s = c->env.ops->remove(c->env.ctx, path)) != CDB_OK && s != CDB_E_NOT_FOUND)
         return s;
@@ -2218,8 +2614,11 @@ static void abandon_body(cdb_coord *c)
     c->joined = 0;
     if (c->use_locks) {
         unlock(c, &c->slot_lock);
+        c->me.role = CDB_COORD_SUB; /* so release_all_body frees coord/primary too */
         release_all_body(c);
+        unlock(c, &c->primary_lock); /* in case not holding_all (a primary abandoning) */
     }
+    c->primary_slot = CDB_COORD_NO_PRIMARY;
     coord_free_work(c); /* release the per-slot block (freed only if env-owned) */
 }
 
