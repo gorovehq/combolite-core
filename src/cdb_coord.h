@@ -163,6 +163,29 @@ void cdb_coord_encode(const cdb_coord_rec *r, cdb_byte_order order, uint8_t *out
  * CDB_OK: never a hang, undefined behaviour, or a garbage range. */
 cdb_status cdb_coord_decode(const uint8_t *in, cdb_byte_order order, cdb_coord_rec *r);
 
+/* The coord/primary durable election record (ADR-0013 C3, spec 14.5.1). One
+ * 512-byte record, written in place then synced; its epoch is always this. */
+#define CDB_COORD_PRIMARY_EPOCH 1u
+/* "\x89CDBPRI\n" magic length -- the record carries only these fields; the rest
+ * of the 512 bytes is reserved and must be zero (fail-closed on decode). */
+typedef struct cdb_coord_primary_rec {
+    uint16_t slot;   /* the primary's slot */
+    uint16_t nslots; /* the sized slot count, immutable while in use (spec 5.2) */
+    uint8_t db_id[16];
+    uint8_t session[16]; /* the primary's session at the time it was written */
+} cdb_coord_primary_rec;
+
+/* Encodes the coord/primary record into one 512-byte block (ADR-0013 C3). */
+void cdb_coord_primary_encode(const cdb_coord_primary_rec *r, cdb_byte_order order, uint8_t *out);
+/* Decodes and checks a coord/primary record. A wrong magic, byte order, epoch
+ * or CRC -> CDB_E_CORRUPT (the reader treats it as torn/missing); nonzero
+ * reserved bytes -> CDB_E_MALFORMED (spec 14.6.5). Fuzz/torn input yields only
+ * CDB_E_CORRUPT / CDB_E_MALFORMED / CDB_OK: never a hang, undefined behaviour,
+ * or a garbage field. The db_id is returned, not matched here -- the reader
+ * matches it against its own and treats a mismatch as torn/missing. */
+cdb_status cdb_coord_primary_decode(const uint8_t *in, cdb_byte_order order,
+                                    cdb_coord_primary_rec *r);
+
 /* Timing and capacity. Zero fields take the provisional defaults of spec
  * 5.9.6; they move to the device-class table once measured. */
 typedef struct cdb_coord_config {
@@ -254,12 +277,21 @@ typedef struct cdb_coord {
     int use_locks;            /* the environment has the lock hook (spec 5.8) */
     cdb_lock *slot_lock;      /* this slot's lock, held for the session */
     cdb_lock *dir_lock; /* coord/lock: shared while joining, exclusive to remove the directory */
-    cdb_lock *primary_lock; /* coord/primary's lock (ADR-0013 C3); reserved, unused in C2 */
-    cdb_lock **held;        /* [nslots] other slots' locks, in the work block */
-    int holding_all;        /* cdb_coord_hold_all succeeded and is not released */
-    cdb_mutex *mx;          /* shared with the responder; NULL without one */
-    int64_t wrote_at;       /* monotonic time of the last record written, by either thread */
-    int lost;               /* the responder found the slot taken over (fallback) */
+    cdb_lock *primary_lock;   /* coord/primary's lock (ADR-0013 C3): held by the
+                               * primary for the session (lock mode); NULL for a
+                               * subordinate, or in fallback mode */
+    unsigned primary_slot;    /* the published primary slot (ADR-0013 C3): this
+                               * coordinator's own slot when it is primary, the
+                               * adopted record's slot when subordinate, else
+                               * CDB_COORD_NO_PRIMARY */
+    int64_t primary_next_try; /* earliest monotonic time to retry a rank>0
+                               * re-election (reviewer change 2, non-blocking);
+                               * 0 = try at the next beat */
+    cdb_lock **held;          /* [nslots] other slots' locks, in the work block */
+    int holding_all;          /* cdb_coord_hold_all succeeded and is not released */
+    cdb_mutex *mx;            /* shared with the responder; NULL without one */
+    int64_t wrote_at;         /* monotonic time of the last record written, by either thread */
+    int lost;                 /* the responder found the slot taken over (fallback) */
 } cdb_coord;
 
 /* What cdb_coord_status_begin replaced, for cdb_coord_status_end. */
@@ -315,9 +347,10 @@ size_t cdb_coord_work_size(unsigned nslots);
  * slot count. Read-only; the slot state is lock-free read-mostly. */
 const cdb_coord_peer *cdb_coord_peer_at(const cdb_coord *c, unsigned s);
 
-/* The published primary slot. In C2 no election runs, so this is always
- * CDB_COORD_NO_PRIMARY; C3 fills it from coord/primary without changing the
- * signature. */
+/* The published primary slot (ADR-0013 C3): this coordinator's slot when it is
+ * primary, the slot adopted from coord/primary when subordinate, or
+ * CDB_COORD_NO_PRIMARY when no primary is known (e.g. before a join, or a
+ * fallback joiner that found no valid record). */
 unsigned cdb_coord_primary_slot(const cdb_coord *c);
 
 /* Refreshes which slots have a file (the scan bitmap) and hi, by listing the

@@ -113,7 +113,7 @@ static void test_struct_fields_and_slots_max(void)
     TEST_ASSERT_TRUE(c.hi <= c.nslots);
     TEST_ASSERT_NOT_NULL(c.peers);
     TEST_ASSERT_NOT_NULL(c.work);
-    TEST_ASSERT_NULL(c.primary_lock); /* reserved field, unused until C3 */
+    TEST_ASSERT_NOT_NULL(c.primary_lock); /* C3: the primary holds coord/primary's lock */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&c));
 }
 
@@ -294,12 +294,12 @@ static void test_sizing_from_high_slot_file(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&c));
 }
 
-/* ------------------------------------------------------------ AC9: count > 64, no primary */
+/* ------------------------------------------------------------ AC9: count > 64, primary (C3) */
 
-static void test_nslots_above_64_no_primary_access(void)
+static void test_nslots_above_64_primary_access(void)
 {
     static cdb_coord a, b;
-    int exists = 1;
+    int exists = 0;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, join_cfg(&a, 70)); /* capacity beyond the old fixed 64 */
     beating[nbeating++] = &a;
@@ -309,11 +309,12 @@ static void test_nslots_above_64_no_primary_access(void)
     TEST_ASSERT_TRUE(a.me.slot < 70u && b.me.slot < 70u);
     TEST_ASSERT_TRUE(a.me.slot != b.me.slot); /* lowest free taken, distinct */
 
-    /* C3 is not touched: no election, no coord/primary, the no-primary sentinel. */
+    /* C3: the first joiner is primary and publishes coord/primary; the second
+     * adopts its count and names it as the primary. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, env.ops->exists(env.ctx, COORD "/primary", &exists));
-    TEST_ASSERT_FALSE(exists);
-    TEST_ASSERT_EQUAL_UINT(CDB_COORD_NO_PRIMARY, cdb_coord_primary_slot(&a));
-    TEST_ASSERT_EQUAL_UINT(CDB_COORD_NO_PRIMARY, cdb_coord_primary_slot(&b));
+    TEST_ASSERT_TRUE(exists);
+    TEST_ASSERT_EQUAL_UINT(a.me.slot, cdb_coord_primary_slot(&a));
+    TEST_ASSERT_EQUAL_UINT(a.me.slot, cdb_coord_primary_slot(&b));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&b));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&a));
@@ -336,8 +337,8 @@ static void test_accessors(void)
     TEST_ASSERT_NULL(cdb_coord_peer_at(&c, c.nslots));
     TEST_ASSERT_NULL(cdb_coord_peer_at(&c, c.nslots + 1000u));
 
-    /* No election in C2. */
-    TEST_ASSERT_EQUAL_UINT(CDB_COORD_NO_PRIMARY, cdb_coord_primary_slot(&c));
+    /* C3: the lone coordinator is the primary and names its own slot. */
+    TEST_ASSERT_EQUAL_UINT(c.me.slot, cdb_coord_primary_slot(&c));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&c));
 }
 
@@ -494,7 +495,7 @@ int main(void)
     RUN_TEST(test_on_name_1_to_5_digits_reject_oversize);
     RUN_TEST(test_scan_opens_only_listed_no_storm);
     RUN_TEST(test_sizing_from_high_slot_file);
-    RUN_TEST(test_nslots_above_64_no_primary_access);
+    RUN_TEST(test_nslots_above_64_primary_access);
     RUN_TEST(test_accessors);
     RUN_TEST(test_leave_frees_owned_not_caller_owned);
     RUN_TEST(test_fuzz_on_name_and_worksize_bounds);

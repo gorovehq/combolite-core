@@ -505,7 +505,7 @@ static void test_remove_slot_needs_every_lock(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_hold_all(&a, 1, &all));
     TEST_ASSERT_FALSE(all);
     TEST_ASSERT_FALSE(a.holding_all);
-    TEST_ASSERT_EQUAL_UINT(2, cdb_faultenv_held_locks(&fe)); /* the slots' own */
+    TEST_ASSERT_EQUAL_UINT(3, cdb_faultenv_held_locks(&fe)); /* the two slots' + the primary's coord/primary (C3) */
 
     cdb_coord_abandon(&b);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_hold_all(&a, 1, &all));
@@ -2337,7 +2337,7 @@ static void test_close_leaves_journal_pending(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_read_slot(&p1.db.coord, 1, &r, &valid));
     TEST_ASSERT_TRUE(valid);
     TEST_ASSERT_EQUAL_UINT(CDB_COORD_CLOSED | CDB_COORD_JOURNAL | CDB_COORD_LOCKED, r.flags);
-    TEST_ASSERT_EQUAL_UINT(1, cdb_faultenv_held_locks(&fe)); /* p1's slot only */
+    TEST_ASSERT_EQUAL_UINT(2, cdb_faultenv_held_locks(&fe)); /* p1's slot + its coord/primary (C3) */
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&p1.db));
     TEST_ASSERT_EQUAL_STRING("b", value_of(&p1, 2));

@@ -15,12 +15,14 @@
 #include "combolite/cdb_env.h"
 #include "cdb_faultdev.h"
 
-#define CDB_FAULTENV_MAX_FILES \
-    16 /* three processes' journals, overlays and slots, coord/lock, a rotation */
+#define CDB_FAULTENV_MAX_FILES                                                     \
+    20 /* three processes' journals, overlays and slots, coord/lock, coord/primary \
+        * (ADR-0013 C3), a rotation */
 #define CDB_FAULTENV_MAX_DIRS 4
 #define CDB_FAULTENV_NAME 160
 #define CDB_FAULTENV_MAX_ALLOCS 256
-#define CDB_FAULTENV_MAX_LOCKS 16
+#define CDB_FAULTENV_MAX_LOCKS \
+    24 /* slot locks + coord/lock + coord/primary across three processes (ADR-0013 C3) */
 
 typedef struct cdb_faultenv_file {
     char name[CDB_FAULTENV_NAME];
