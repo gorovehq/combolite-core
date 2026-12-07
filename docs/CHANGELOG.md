@@ -13,6 +13,37 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Coordinator Step-6 primary election — ADR-0013 slice C3 (#67); coordinator-slot-format epic COMPLETE.**
+  A durable `coord/primary` record (magic `\x89CDBPRI\n`, epoch, primary slot, `nslots`, CRC32C@508;
+  torn/missing → BUSY to the dead timeout, `nslots` < highest-slot+1 → CDB_E_CORRUPT, nonzero reserved →
+  CDB_E_MALFORMED) plus lock-mode rank re-election in `beat_body` on the engine thread: rank-0 wins at
+  once, otherwise a **non-blocking** next-try time (never sleeps in `beat_body`). A re-elected primary
+  publishes the **in-memory** `nslots` (never a read-back, possibly-torn value), sets role 2, and keeps
+  its clock; `hold_all` takes `coord/primary` and removes it at the last close; the fallback-mode elected
+  primary writes it unlocked and a fallback joiner adopts a valid record's `nslots`. Tested with a
+  three-process kill matrix (±baton, mid-rewrite), fail-closed decode, and a real-`flock` host-thread
+  test. With C1+C2+C3 merged, the coordinator-slot-format epic (#67) is complete.
+
+- **Step-6 primary election — ADR-0013 slice C3 (#67); completes the coordinator-slot-format epic.**
+  A durable `coord/primary` record (512 B: magic `\x89CDBPRI\n`, byte order, epoch 1, primary slot,
+  `nslots`, `db_id`, session, CRC32C@508) now carries the elected primary and the established slot
+  count across process deaths. New `cdb_coord_primary_encode` / `cdb_coord_primary_decode` with
+  fail-closed verdicts — wrong magic/order/epoch/CRC ⇒ `CDB_E_CORRUPT` (torn/missing), nonzero reserved
+  ⇒ `CDB_E_MALFORMED`, `nslots < highest-slot+1` ⇒ `CDB_E_CORRUPT`; torn/missing while a live primary
+  holds the lock is re-read to the dead timeout then `CDB_E_BUSY` (D3). Lock mode: the primary holds
+  `coord/primary`'s lock for its session; a joiner adopts the record's `nslots` on BUSY, sizes fresh
+  when nobody is alive, and keeps the count on re-election. `beat_body` runs a **non-blocking rank
+  re-election** on the engine thread — rank 0 (fewest live lower-priority peers) wins at once and
+  rewrites the record with its **in-memory** `nslots` (reviewer change 1, never a torn read-back) +
+  role 2, keeping its clock; rank > 0 records an earliest next-try time and never sleeps in the call
+  path (reviewer change 2). `hold_all` takes `coord/primary` and the last close removes it; fallback
+  mode writes it unlocked (D2) and a fallback joiner adopts a valid record's count without claiming
+  primary while that slot heartbeats. `cdb_coord_primary_slot` now reports the live/adopted primary.
+  Adversarial battery: decoder fuzz (ASan+UBSan), three-process kill matrix (with/without the baton),
+  kill-mid-rewrite torn handling, host-thread real-`flock` test, and red→green levers for all five
+  negative checks. C1/C2 behavior unchanged. (`CDB_FAULTENV_MAX_FILES` 16→20, `MAX_LOCKS` 16→24 as the
+  test-support consequence of the per-coordinator `coord/primary` file + lock.)
+
 - **Dynamic coordinator slots — ADR-0013 slice C2 (#67).** The 64-slot compile-fixed coordinator
   (`CDB_COORD_MAX`) becomes dynamic up to `CDB_COORD_SLOTS_MAX` (65,534): per-slot state (peers, held
   ranges, slot bitmap) moves into a work block allocated once when the count is known. Work memory is
