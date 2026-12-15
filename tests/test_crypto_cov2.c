@@ -155,17 +155,18 @@ static void test_resolve_key_file_errors(void)
 static void test_identity_verify_invalid_args(void)
 {
     cdb_identity id;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     const char *msg = "m";
 
     memset(sig, 0, sizeof sig);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate(&id, 1, 1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id, msg, 1, sig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id, msg, 1, sig, &siglen));
 
     /* public_key NULL, sig NULL, and msg_len > 0 with NULL msg. */
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(NULL, msg, 1, sig));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(id.public_key, msg, 1, NULL));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(id.public_key, NULL, 1, sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(NULL, msg, 1, sig, siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(id.public_key, msg, 1, NULL, siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(id.public_key, NULL, 1, sig, siglen));
 }
 
 int main(void)

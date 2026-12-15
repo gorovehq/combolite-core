@@ -213,7 +213,8 @@ static void test_subkey_arg_guards(void)
 static void test_identity_arg_guards(void)
 {
     cdb_identity id;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     uint8_t pub[CDB_IDENTITY_PUBKEY_SIZE];
     const char *msg = "msg";
 
@@ -223,14 +224,15 @@ static void test_identity_arg_guards(void)
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_generate(NULL, 1, 1));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate(&id, 1, 1));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(NULL, msg, 3, sig));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(&id, msg, 3, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(NULL, msg, 3, sig, &siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(&id, msg, 3, NULL, &siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(&id, msg, 3, sig, NULL));
     /* msg_len > 0 with NULL msg is rejected before any hashing. */
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(&id, NULL, 3, sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(&id, NULL, 3, sig, &siglen));
 
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(NULL, msg, 3, sig));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(pub, msg, 3, NULL));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(pub, NULL, 3, sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(NULL, msg, 3, sig, siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(pub, msg, 3, NULL, siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_verify(pub, NULL, 3, sig, siglen));
 }
 
 /* ---- Random bytes and nonce helpers ---- */
