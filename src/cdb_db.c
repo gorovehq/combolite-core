@@ -955,13 +955,13 @@ static cdb_status verify_commit_sig(cdb_db *db, const cdb_record *r)
     if (r->payload_len < CDB_COMMIT_PAYLOAD_SIZE)
         return CDB_E_SECURITY;
     sig_len = cdb_load_u16(r->payload + 32, db->pager.order);
-    if (sig_len != CDB_SIGNATURE_SIZE
+    if (sig_len < CDB_SIG_TAG_SIZE
         || r->payload_len < (uint32_t)CDB_COMMIT_PAYLOAD_SIZE + sig_len)
         return CDB_E_SECURITY; /* missing/stripped signature under an active policy */
     if (cdb_crypto_sha256(r->payload, 32, h) != CDB_OK)
         return CDB_E_SECURITY;
     if (cdb_identity_verify(db->active_identity.public_key, h, 32,
-                            r->payload + CDB_COMMIT_PAYLOAD_SIZE)
+                            r->payload + CDB_COMMIT_PAYLOAD_SIZE, sig_len)
         != CDB_OK)
         return CDB_E_SECURITY;
     return CDB_OK;
@@ -1990,6 +1990,15 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
     if (db->rotation_interval_days > 0 && db->rotation_expired
         && db->rotation_policy == CDB_ROTATION_REFUSE_OPEN)
         return CDB_E_SECURITY;
+
+    /* Strongest-by-default at-rest encryption (spec 12.1, ADR-0020): when a
+     * master key is present but no AEAD was selected, default to AES-256-GCM
+     * rather than persisting plaintext under a key the caller bothered to
+     * supply. AES-256-GCM and ChaCha20-Poly1305 are already post-quantum-safe
+     * (Grover leaves 128-bit security); no new primitive is needed. An explicit
+     * AEAD choice is never overridden, and a keyless open stays plaintext. */
+    if (db->aead_alg == CDB_AEAD_NONE && db->has_master_key)
+        db->aead_alg = CDB_AEAD_AES_256_GCM;
 
     cdb_pager_set_crypto(&db->pager, db->aead_alg, db->has_master_key ? db->master_key : NULL,
                          db->has_integrity_key ? db->integrity_key : NULL, cdb_db_domain_key_cb,
@@ -3265,12 +3274,13 @@ static cdb_status tx_commit_locked(cdb_db *db)
      * produced rather than writing an unsigned commit (FR2). */
     if (db->has_identity && db->signing_policy == CDB_SIGN_EVERY_REVISION) {
         uint8_t h[32];
+        size_t slen = 0;
         cdb_crypto_sha256(info, 32, h);
         s = cdb_identity_sign_env(&db->env, &db->active_identity, h, 32,
-                                  info + CDB_COMMIT_PAYLOAD_SIZE);
+                                  info + CDB_COMMIT_PAYLOAD_SIZE, &slen);
         if (s != CDB_OK)
             return s;
-        sig_len = CDB_SIGNATURE_SIZE;
+        sig_len = (uint16_t)slen; /* tagged blob [sig_alg:1][body] (spec 12.5) */
         cdb_store_u16(info + 32, (uint16_t)sig_len, db->pager.order);
     }
     memset(&r, 0, sizeof r);

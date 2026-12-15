@@ -224,20 +224,21 @@ static void test_resolve_key_schemes(void)
 static void test_identity_sign_verify_failure(void)
 {
     cdb_identity id;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     const char *msg = "sign me";
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate(&id, 101, 7));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id, msg, strlen(msg), sig));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id.public_key, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id, msg, strlen(msg), sig, &siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id.public_key, msg, strlen(msg), sig, siglen));
     /* tampered message fails */
-    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id.public_key, "sign ME", strlen(msg), sig));
-    /* tampered signature fails */
-    sig[0] ^= 0xFF;
-    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id.public_key, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id.public_key, "sign ME", strlen(msg), sig, siglen));
+    /* tampered signature body fails */
+    sig[CDB_SIG_TAG_SIZE] ^= 0xFF;
+    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id.public_key, msg, strlen(msg), sig, siglen));
     /* invalid args */
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_generate(NULL, 1, 1));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(NULL, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_identity_sign(NULL, msg, strlen(msg), sig, &siglen));
 }
 
 static void test_random_and_wipe(void)

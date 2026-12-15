@@ -11,6 +11,32 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ## [Unreleased]
 
+### Changed
+
+- **Signature-algorithm agility — self-describing tagged on-disk signatures (ADR-0020, spec 12.5).**
+  Persisted signatures (audit-chain events, signed revisions, signed document revisions) become a
+  tagged blob `[sig_alg:1][body]` instead of a bare 64-byte ECDSA `r‖s`. `cdb_sig_alg` is a one-byte
+  enum (`CDB_SIG_ALG_ECDSA_P256_SHA256 = 1`; 2+ reserved for a future hybrid classical+PQ scheme),
+  `cdb_identity` carries a `sig_alg` field, and `cdb_sig_blob_size(alg)` sizes a trailer whose length
+  is not stored. `cdb_identity_sign[_env]` now report the blob length (`out_sig_len`); `cdb_identity_verify`
+  takes `(sig, sig_len)`, reads the tag, validates the body length, and **fails closed** on an unknown
+  algorithm or a mismatched length. **Hard cutover (pre-1.0):** the tagged layout is canonical;
+  validators reject the old bare-64 trailer. No stored format is migrated (no enclave/M27 store ships
+  yet). Held to `tests/test_crypto_sig_agility.c` (round-trip, blob-size, unknown-tag, bad-length,
+  unknown-identity-alg). Proposed — security-relevant format change pending human review.
+
+### Security
+
+- **Post-quantum posture (Phase 0) + strongest-by-default at-rest encryption (ADR-0020).** The
+  symmetric at-rest layer (AES-256-GCM / ChaCha20-Poly1305 / AES Key Wrap / SHA-256) is already
+  post-quantum-safe (Grover leaves AES-256 at 128-bit), so it needs no new primitive; the quantum gap
+  is **signatures** (ECDSA P-256, broken by Shor), which the tagged format above makes migratable
+  without a format break. When a master key is configured but no AEAD algorithm is selected, the
+  database now defaults to **AES-256-GCM** rather than persisting plaintext (an explicit choice is
+  never overridden; a keyless open stays plaintext). mbedTLS 3.6.5 ships no post-quantum primitive, so
+  a hybrid ECDSA‖ML-DSA signature is **Phase 1**, gated on mbedTLS 4.x / TF-PSA-Crypto (or an approved
+  liboqs) — tracked in `docs/BACKLOG.md`.
+
 ### Added
 
 - **Public consumer facade F1 — CMBQL query submission + streaming row iteration (ADR-0018, #122).**

@@ -176,28 +176,30 @@ static void test_identity_generate_env_no_hook_fail_closed(void)
 static void test_identity_sign_env_uses_hook(void)
 {
     cdb_identity id;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     const char *msg = "governance revision";
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate_env(&wrapped_env, &id, 9, 2));
     rng_calls = 0;
     TEST_ASSERT_EQUAL_INT(CDB_OK,
-                          cdb_identity_sign_env(&wrapped_env, &id, msg, strlen(msg), sig));
+                          cdb_identity_sign_env(&wrapped_env, &id, msg, strlen(msg), sig, &siglen));
     TEST_ASSERT_TRUE(rng_calls >= 1);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id.public_key, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id.public_key, msg, strlen(msg), sig, siglen));
 }
 
 /* AC2: signing fails closed when the env RNG fails. */
 static void test_identity_sign_env_fail_closed(void)
 {
     cdb_identity id;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     const char *msg = "x";
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate_env(&wrapped_env, &id, 9, 2));
     rng_fail = 1;
-    TEST_ASSERT_NOT_EQUAL(CDB_OK, cdb_identity_sign_env(&wrapped_env, &id, msg, strlen(msg), sig));
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_identity_sign_env(NULL, &id, msg, strlen(msg), sig));
+    TEST_ASSERT_NOT_EQUAL(CDB_OK, cdb_identity_sign_env(&wrapped_env, &id, msg, strlen(msg), sig, &siglen));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_identity_sign_env(NULL, &id, msg, strlen(msg), sig, &siglen));
 }
 
 /* AC1: envelope key wrapping draws its nonce from the env hook and round-trips. */

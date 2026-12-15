@@ -534,7 +534,8 @@ static void test_key_providers(void)
 static void test_identities_and_signatures(void)
 {
     cdb_identity id1, id2;
-    uint8_t sig[CDB_SIGNATURE_SIZE];
+    uint8_t sig[CDB_SIG_MAX_SIZE];
+    size_t siglen = 0;
     const char *msg = "Attributed transaction revision audit event";
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_generate(&id1, 1001, 1));
@@ -544,20 +545,20 @@ static void test_identities_and_signatures(void)
     TEST_ASSERT_TRUE(id1.public_key[0] == 0x02 || id1.public_key[0] == 0x03);
 
     /* Sign message with id1 */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id1, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_sign(&id1, msg, strlen(msg), sig, &siglen));
 
     /* Verify with id1's public key */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id1.public_key, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_identity_verify(id1.public_key, msg, strlen(msg), sig, siglen));
 
     /* Verify with wrong public key fails */
-    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id2.public_key, msg, strlen(msg), sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id2.public_key, msg, strlen(msg), sig, siglen));
 
     /* Verify with tampered message fails */
-    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id1.public_key, "Tampered message", 16, sig));
+    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id1.public_key, "Tampered message", 16, sig, siglen));
 
-    /* Verify with corrupted signature fails */
-    sig[0] ^= 0x01;
-    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id1.public_key, msg, strlen(msg), sig));
+    /* Verify with corrupted signature fails (flip a byte of the signature body) */
+    sig[CDB_SIG_TAG_SIZE] ^= 0x01;
+    TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_identity_verify(id1.public_key, msg, strlen(msg), sig, siglen));
 }
 
 static void test_crypto_wipe(void)

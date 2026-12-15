@@ -297,6 +297,7 @@ cdb_add_test(test_table_cov2)
 cdb_add_test(test_compile_query_cov)
 cdb_add_test(test_compile_proc_cov)
 cdb_add_test(test_crypto_cov2)
+cdb_add_test(test_crypto_sig_agility)
 cdb_add_test(test_table_cov3)
 cdb_add_test(test_robustness_f56)
 
