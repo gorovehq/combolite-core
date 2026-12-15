@@ -15,6 +15,8 @@ The algorithm is chosen per file and recorded in a header flag, in the same way 
 - **AES-256-GCM.** Hardware-accelerated on ESP32 and on most desktop and server CPUs.
 - **ChaCha20-Poly1305.** Fast in software, for chips that have no AES hardware.
 
+**Both algorithms are post-quantum-safe, and AES-256-GCM is the default.** A 256-bit symmetric key keeps 128-bit security against Grover's algorithm, so the at-rest layer needs no post-quantum migration — it is already the strongest available choice. When a master key is configured but no algorithm flag is set, the library selects **AES-256-GCM** rather than persisting plaintext under a key the operator supplied (ADR-0020). An explicit algorithm choice is never overridden, and a database opened without a key stays plaintext (encryption needs a key; it is never forced on silently).
+
 **Nonces are deterministic.**
 
 - **Pages.** The nonce is built from the reserved archive track ID and the page's **write sequence number**. Page sequence numbers are unique across the whole file.
@@ -103,6 +105,7 @@ The library ships with a set of providers. Applications can register further pro
   - sign every revision;
   - sign audit-series events only (**the default**);
   - sign nothing.
+- **Signature format (crypto-agility).** A persisted signature is a self-describing **tagged blob**: a one-byte algorithm identifier followed by the signature body. An identity records which algorithm its key is for. One algorithm is defined today — **ECDSA P-256 over SHA-256** (identifier 1, a 64-byte body); identifiers 2 and above are reserved for a future **hybrid classical-plus-post-quantum** scheme (e.g. ECDSA‖ML-DSA), which signatures break under a quantum adversary (Shor) while the symmetric at-rest layer does not. Because every signature names its algorithm, a primitive can be added without reflowing the audit, revision or document formats. Verification reads the tag, checks the body length against it, and **fails closed** on an unknown algorithm or a mismatched length. Where a format does not store the signature length (the document trailer), the length is derived from the signing algorithm. Layout and the post-quantum migration posture: ADR-0020.
 
 #### 12.5.1 What RBAC does and does not protect
 

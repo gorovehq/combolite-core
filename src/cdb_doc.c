@@ -540,12 +540,19 @@ static cdb_status read_revision(cdb_db *db, uint64_t lid, envelope *e, uint8_t *
      * but its bytes are still excluded from the body. */
     if (e->flags & ENV_FLAG_SIGNED) {
         const uint8_t *sig;
-        if ((size_t)(end - pl) < ENV_SIZE + (size_t)CDB_SIGNATURE_SIZE)
+        /* The tagged signature blob's length is a function of the signing
+         * algorithm; the read path uses the active identity's algorithm to
+         * carve it (spec 12.5, ADR-0020), consistent with the audit read path.
+         * A 0 size (no/unknown active identity) means the bytes are excluded
+         * from the body but not re-verified. */
+        size_t sb = db->has_identity ? cdb_sig_blob_size(db->active_identity.sig_alg)
+                                     : (size_t)CDB_SIG_MAX_SIZE;
+        if (sb == 0u || (size_t)(end - pl) < ENV_SIZE + sb)
             return CDB_E_CORRUPT;
-        sig = end - CDB_SIGNATURE_SIZE;
+        sig = end - sb;
         end = sig;
         if (db->has_identity
-            && cdb_identity_verify(db->active_identity.public_key, pl, (size_t)(end - pl), sig)
+            && cdb_identity_verify(db->active_identity.public_key, pl, (size_t)(end - pl), sig, sb)
                    != CDB_OK)
             return CDB_E_SECURITY;
     }
@@ -615,7 +622,7 @@ static size_t summary_bytes(int has_summary, size_t summary_len)
 static size_t sig_reserve(const cdb_db *db)
 {
     return (db->has_identity && db->signing_policy == CDB_SIGN_EVERY_REVISION)
-               ? (size_t)CDB_SIGNATURE_SIZE
+               ? cdb_sig_blob_size(db->active_identity.sig_alg) /* tagged blob (spec 12.5) */
                : 0u;
 }
 
@@ -729,12 +736,13 @@ static cdb_status write_revision(cdb_db *db, struct cdb_doc_pool *pool, const en
      * aborts the write rather than persisting an unsigned revision that reads
      * back as "signed". */
     if (sig) {
+        size_t slen = 0;
         if (len > wcap)
             return CDB_E_OVERFLOW;
-        if ((s = cdb_identity_sign_env(&db->env, &db->active_identity, pl, len, pl + len))
+        if ((s = cdb_identity_sign_env(&db->env, &db->active_identity, pl, len, pl + len, &slen))
             != CDB_OK)
             return s;
-        len += sig;
+        len += slen; /* tagged blob; slen == sig reserve for this algorithm */
     }
     /* A small revision becomes a nibblet (spec 16.1), found by its owner
      * key (entry, revision). */

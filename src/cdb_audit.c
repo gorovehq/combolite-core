@@ -238,11 +238,12 @@ static cdb_status audit_append(cdb_db *db, uint16_t event_type, uint32_t princip
      * chain. Fail closed: if signing is required but fails, the event is not
      * appended unsigned. */
     if (db->has_identity && db->signing_policy != CDB_SIGN_NONE) {
+        size_t slen = 0;
         s = cdb_identity_sign_env(&db->env, &db->active_identity, vbuf + AUDIT_OFF_HASH, 32,
-                                  vbuf + AUDIT_OFF_PAYLOAD + payload_len);
+                                  vbuf + AUDIT_OFF_PAYLOAD + payload_len, &slen);
         if (s != CDB_OK)
             return s;
-        sig_len = CDB_SIGNATURE_SIZE;
+        sig_len = (uint16_t)slen; /* tagged blob [sig_alg:1][body] (spec 12.5) */
     }
     vlen = AUDIT_HDR_LEN + payload_len + sig_len;
 
@@ -356,13 +357,15 @@ cdb_status cdb_audit_verify(cdb_db *db, int64_t from_ts, int64_t to_ts, int *val
         plen = cdb_load_u32(v + AUDIT_OFF_PAYLOAD_LEN, CDB_ORDER_BIG);
 
         /* sig_len is derived from the record length (trailer after the payload)
-         * and must be exactly 0 (unsigned) or CDB_SIGNATURE_SIZE (signed). */
+         * and must be exactly 0 (unsigned) or a valid tagged-signature blob
+         * length (signed; spec 12.5, ADR-0020). cdb_identity_verify re-checks
+         * the tag and body length below. */
         if (vlen < (size_t)AUDIT_HDR_LEN + plen) {
             *valid = 0;
             return CDB_OK;
         }
         sig_len = (uint16_t)(vlen - AUDIT_HDR_LEN - plen);
-        if (sig_len != 0 && sig_len != CDB_SIGNATURE_SIZE) {
+        if (sig_len != 0 && sig_len != CDB_SIG_TAG_SIZE + CDB_SIGNATURE_SIZE) {
             *valid = 0;
             return CDB_OK;
         }
@@ -389,9 +392,9 @@ cdb_status cdb_audit_verify(cdb_db *db, int64_t from_ts, int64_t to_ts, int *val
         /* FR4/AC9: when the event carries a signature and an identity is
          * active, verify it over the self-hash with the active principal's
          * public key. A bad signature fails closed (tamper-evident). */
-        if (sig_len == CDB_SIGNATURE_SIZE && db->has_identity) {
+        if (sig_len > 0 && db->has_identity) {
             if (cdb_identity_verify(db->active_identity.public_key, v + AUDIT_OFF_HASH, 32,
-                                    v + AUDIT_OFF_PAYLOAD + plen)
+                                    v + AUDIT_OFF_PAYLOAD + plen, sig_len)
                 != CDB_OK) {
                 *valid = 0;
                 return CDB_OK;

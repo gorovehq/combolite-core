@@ -499,6 +499,7 @@ static cdb_status identity_generate_rng(cdb_identity *out_id, uint64_t principal
     memset(out_id, 0, sizeof(*out_id));
     out_id->principal_id = principal_id;
     out_id->tenant_id = tenant_id;
+    out_id->sig_alg = CDB_SIG_ALG_ECDSA_P256_SHA256;
 
     mbedtls_ecdsa_init(&ctx);
     ret = mbedtls_ecdsa_genkey(&ctx, MBEDTLS_ECP_DP_SECP256R1, f_rng, p_rng);
@@ -535,8 +536,11 @@ cdb_status cdb_identity_generate_env(const cdb_env *env, cdb_identity *out_id,
 /* Shared signing taking an explicit mbedtls f_rng. mbedtls uses the RNG to
  * blind even the deterministic (RFC 6979) signature, so a genuine entropy
  * source is required; env_f_rng fails closed when none is available. */
+/* Writes the tagged signature blob [sig_alg:1][body] into out_sig and reports
+ * its length. Dispatches on id->sig_alg (spec 12.5, ADR-0020); an unknown
+ * algorithm fails closed. */
 static cdb_status identity_sign_rng(const cdb_identity *id, const void *msg, size_t msg_len,
-                                    uint8_t sig[CDB_SIGNATURE_SIZE],
+                                    uint8_t out_sig[CDB_SIG_MAX_SIZE], size_t *out_sig_len,
                                     int (*f_rng)(void *, unsigned char *, size_t), void *p_rng)
 {
     mbedtls_ecp_group grp;
@@ -545,8 +549,10 @@ static cdb_status identity_sign_rng(const cdb_identity *id, const void *msg, siz
     cdb_status status;
     int ret;
 
-    if (id == NULL || sig == NULL || (msg_len > 0 && msg == NULL))
+    if (id == NULL || out_sig == NULL || out_sig_len == NULL || (msg_len > 0 && msg == NULL))
         return CDB_E_INVALID_ARG;
+    if (id->sig_alg != CDB_SIG_ALG_ECDSA_P256_SHA256)
+        return CDB_E_INVALID_ARG; /* fail closed: unknown signature algorithm */
 
     status = cdb_crypto_sha256(msg, msg_len, hash);
     if (status != CDB_OK)
@@ -568,9 +574,10 @@ static cdb_status identity_sign_rng(const cdb_identity *id, const void *msg, siz
     }
 
     if (ret == 0) {
-        ret = mbedtls_mpi_write_binary(&r, sig, 32);
+        out_sig[0] = CDB_SIG_ALG_ECDSA_P256_SHA256; /* self-describing tag */
+        ret = mbedtls_mpi_write_binary(&r, out_sig + CDB_SIG_TAG_SIZE, 32);
         if (ret == 0)
-            ret = mbedtls_mpi_write_binary(&s, sig + 32, 32);
+            ret = mbedtls_mpi_write_binary(&s, out_sig + CDB_SIG_TAG_SIZE + 32, 32);
     }
 
     mbedtls_mpi_free(&d);
@@ -579,25 +586,34 @@ static cdb_status identity_sign_rng(const cdb_identity *id, const void *msg, siz
     mbedtls_ecp_group_free(&grp);
     cdb_crypto_wipe(hash, sizeof(hash));
 
-    return ret == 0 ? CDB_OK : CDB_E_CORRUPT;
+    if (ret != 0)
+        return CDB_E_CORRUPT;
+    *out_sig_len = CDB_SIG_TAG_SIZE + CDB_SIGNATURE_SIZE;
+    return CDB_OK;
+}
+
+size_t cdb_sig_blob_size(cdb_sig_alg alg)
+{
+    return alg == CDB_SIG_ALG_ECDSA_P256_SHA256 ? CDB_SIG_TAG_SIZE + CDB_SIGNATURE_SIZE : 0u;
 }
 
 cdb_status cdb_identity_sign(const cdb_identity *id, const void *msg, size_t msg_len,
-                             uint8_t sig[CDB_SIGNATURE_SIZE])
+                             uint8_t out_sig[CDB_SIG_MAX_SIZE], size_t *out_sig_len)
 {
-    return identity_sign_rng(id, msg, msg_len, sig, platform_entropy_rng, NULL);
+    return identity_sign_rng(id, msg, msg_len, out_sig, out_sig_len, platform_entropy_rng, NULL);
 }
 
 cdb_status cdb_identity_sign_env(const cdb_env *env, const cdb_identity *id, const void *msg,
-                                 size_t msg_len, uint8_t sig[CDB_SIGNATURE_SIZE])
+                                 size_t msg_len, uint8_t out_sig[CDB_SIG_MAX_SIZE],
+                                 size_t *out_sig_len)
 {
     if (env == NULL || env->ops == NULL || env->ops->random == NULL)
         return CDB_E_SECURITY; /* fail closed: no env RNG */
-    return identity_sign_rng(id, msg, msg_len, sig, env_f_rng, (void *)env);
+    return identity_sign_rng(id, msg, msg_len, out_sig, out_sig_len, env_f_rng, (void *)env);
 }
 
 cdb_status cdb_identity_verify(const uint8_t public_key[CDB_IDENTITY_PUBKEY_SIZE], const void *msg,
-                               size_t msg_len, const uint8_t sig[CDB_SIGNATURE_SIZE])
+                               size_t msg_len, const uint8_t *sig, size_t sig_len)
 {
     mbedtls_ecp_group grp;
     mbedtls_ecp_point Q;
@@ -608,6 +624,15 @@ cdb_status cdb_identity_verify(const uint8_t public_key[CDB_IDENTITY_PUBKEY_SIZE
 
     if (public_key == NULL || sig == NULL || (msg_len > 0 && msg == NULL))
         return CDB_E_INVALID_ARG;
+    /* Self-describing tag (spec 12.5, ADR-0020): read and validate the
+     * algorithm and body length before dispatch. An unknown tag or a length
+     * that disagrees with the tag is unverifiable and fails closed. */
+    if (sig_len < CDB_SIG_TAG_SIZE)
+        return CDB_E_CORRUPT;
+    if (sig[0] != CDB_SIG_ALG_ECDSA_P256_SHA256)
+        return CDB_E_CORRUPT; /* unknown signature algorithm */
+    if (sig_len != CDB_SIG_TAG_SIZE + CDB_SIGNATURE_SIZE)
+        return CDB_E_CORRUPT; /* wrong body length for this algorithm */
 
     status = cdb_crypto_sha256(msg, msg_len, hash);
     if (status != CDB_OK)
@@ -622,9 +647,9 @@ cdb_status cdb_identity_verify(const uint8_t public_key[CDB_IDENTITY_PUBKEY_SIZE
     if (ret == 0)
         ret = mbedtls_ecp_point_read_binary(&grp, &Q, public_key, CDB_IDENTITY_PUBKEY_SIZE);
     if (ret == 0)
-        ret = mbedtls_mpi_read_binary(&r, sig, 32);
+        ret = mbedtls_mpi_read_binary(&r, sig + CDB_SIG_TAG_SIZE, 32);
     if (ret == 0)
-        ret = mbedtls_mpi_read_binary(&s, sig + 32, 32);
+        ret = mbedtls_mpi_read_binary(&s, sig + CDB_SIG_TAG_SIZE + 32, 32);
 
     if (ret == 0)
         ret = mbedtls_ecdsa_verify(&grp, hash, CDB_CRYPTO_HASH_SIZE, &Q, &r, &s);

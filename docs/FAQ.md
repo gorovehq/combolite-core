@@ -106,10 +106,26 @@ hand-rolled:
 - **Identity signing:** **ECDSA on the NIST P-256 (secp256r1) curve**. A principal
   identity is an asymmetric key pair registered in the catalog; by default only
   **audit-series events** are signed (the policy is configurable to sign every
-  revision or nothing).
+  revision or nothing). Signatures are **self-describing** — a one-byte algorithm
+  tag precedes the signature body (`[sig_alg:1][body]`) — so the primitive can be
+  swapped (e.g. for a post-quantum scheme) without reflowing the on-disk format
+  (ADR-0020).
 
 Nonces are **deterministic** (built from a track ID and a sequence number, not an
 RNG); per-session random salts keep forks and restored backups from reusing nonces.
+
+**Is the encryption post-quantum-safe?** The at-rest encryption is: AES-256-GCM,
+ChaCha20-Poly1305, AES Key Wrap and SHA-256 all keep their strength against a
+quantum adversary (Grover's algorithm only halves symmetric security, so AES-256
+retains 128-bit strength). When a master key is configured but no algorithm is
+chosen, the library defaults to **AES-256-GCM** rather than storing plaintext — the
+strongest available at-rest choice, no new dependency needed. The part that a
+quantum computer *would* break is **signatures** (ECDSA P-256, via Shor's
+algorithm), which is an integrity/non-repudiation concern, not encryption. The
+signature format is already made agile (the tag above) so a hybrid
+classical-plus-post-quantum signature can be added without a format break; that is
+**Phase 1**, gated on a vetted post-quantum primitive landing in the approved
+crypto dependency (mbedTLS 4.x) — tracked in `docs/BACKLOG.md` and ADR-0020.
 
 **Honest caveat (do not overstate confidentiality):** `cdb_crypto_wrap_key`
 currently uses a *fixed* AES-GCM nonce under the master key. No wrapped keys are
