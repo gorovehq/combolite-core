@@ -13,6 +13,24 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Public consumer facade F2 — ABI stability gate, versioning tests + API reference (ADR-0019, #122).**
+  Hardens the frozen F0+F1 surface (ABI `0.2.0`) into a **pinnable, versioned contract** — **no new
+  public symbol**. Adds a deterministic, fail-closed **ABI-stability inventory gate**
+  (`tools/check_abi_inventory.sh`, wired into `scripts/check.sh` beside the opaque-boundary and
+  no-engine-logic gates): it regenerates a compiler-free textual inventory of the public surface
+  (function signatures, ordinal-tagged public struct fields + enum values, the version macros, plus
+  the referenced contract enums `cdb_status`/`cdb_value_type`) and (A) fails on any drift from the
+  committed `docs/abi/abi_inventory.txt`, (B) classifies it against the frozen
+  `docs/abi/abi_baseline.txt` — **additive ⇒ MINOR bump, breaking ⇒ MAJOR bump**, else RED
+  (red→green proven by `tests/test_abi_inventory.c`). Adds C **versioning + layout-lock** tests
+  (`tests/test_abi_version.c`: macro↔`cdb_abi_version()` consistency, version **locked to 0.2.0**,
+  `sizeof`/`offsetof` layout lock of the caller-allocated public structs). Adds the hand-written
+  **public API reference** (`docs/api/consumer-facade.md`) covering the full F0+F1 surface + the
+  embedding contract (opaque handles, caller-owned buffers, additive-only-within-a-major, how to
+  pin) with a **tested** `open→query→iterate→close` example (`tests/examples/facade_quickstart.c`,
+  run under ASan+UBSan by `tests/test_facade_example.c`). `cdb_env` is out of the inventory's scope
+  (separate pre-existing contract). Implements ADR-0016 slice F2.
+
 - **Public consumer facade F1 — CMBQL query submission + streaming row iteration (ADR-0018, #122).**
   Additive over the F0 skeleton (ADR-0017): the opaque public ABI (`<combolite/cdb_db.h>`) gains an
   opaque `cdb_query` handle and `cdb_conn_query` (compile the CMBQL text against the connection's

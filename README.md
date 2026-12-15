@@ -100,7 +100,7 @@ and [`FAQ.md`](docs/FAQ.md) for answers on the build, data models, CMBQL, and cr
 
 All public database interfaces are declared in `<combolite/combolite.h>`.
 
-> **Public consumer facade (ADR-0016 / ADR-0017 / ADR-0018, F0–F1).** External applications
+> **Public consumer facade (ADR-0016 / ADR-0017 / ADR-0018 / ADR-0019, F0–F2).** External applications
 > that embed combolite through a **stable, versioned** surface — rather than reaching into
 > `src/` — use `<combolite/cdb_db.h>`: an opaque `cdb_conn` handle with `cdb_conn_open`/`close`,
 > transactions (`cdb_conn_tx_begin`/`commit`/`abort`), and `CDB_ABI_VERSION` + the runtime
@@ -133,6 +133,18 @@ All public database interfaces are declared in `<combolite/combolite.h>`.
 > ```
 >
 > F0 is the open/close/txn + versioning skeleton (ABI `0.1.0`); F1 is additive (ABI `0.2.0`).
+>
+> **F2 (ADR-0019)** hardens that surface into a **pinnable, versioned contract** (no new public
+> symbol). The full reference — every function, struct, enum, the status/error surface, and the
+> embedding contract (opaque handles, caller-owned buffers, additive-only within a major, **how to
+> pin**) — lives in [`docs/api/consumer-facade.md`](docs/api/consumer-facade.md), with a tested
+> `open→query→iterate→close` example. **Within major 0 the ABI changes only additively**: a
+> deterministic, fail-closed stability gate (`tools/check_abi_inventory.sh`, in `scripts/check.sh`)
+> diffs the committed inventory (`docs/abi/abi_inventory.txt`) against a frozen baseline and blocks
+> any removed/renamed symbol, changed signature, reordered/resized struct, or renumbered enum
+> without a **MAJOR** bump (additive needs a **MINOR** bump). **To pin:** gate on `CDB_ABI_VERSION`
+> at compile time (e.g. `#if CDB_ABI_VERSION < 200`) and compare `cdb_abi_version()` at startup to
+> catch a header/library skew.
 
 ### Minimal Lifecycle Example
 

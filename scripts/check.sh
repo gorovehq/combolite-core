@@ -21,4 +21,7 @@ echo "== check.sh: ADR-0017/0018 facade opaque-boundary gate =="
 echo "== check.sh: ADR-0017/0018 facade no-engine-logic gate =="
 "$script_dir/../tools/check_no_engine_logic.sh"
 
+echo "== check.sh: ADR-0019 F2 ABI-stability inventory gate =="
+"$script_dir/../tools/check_abi_inventory.sh"
+
 echo "== check.sh: all gates passed =="

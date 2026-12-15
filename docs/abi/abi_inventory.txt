@@ -1,0 +1,79 @@
+# combolite public ABI inventory (ADR-0019 F2) - DO NOT hand-edit.
+# Regenerate with tools/check_abi_inventory.sh --regenerate and review any delta.
+# Authoritative surface: include/combolite/cdb_db.h plus the referenced contract
+# enums cdb_status (cdb_common.h) and cdb_value_type (cdb_value.h). cdb_env is a
+# separate pre-existing public contract and is out of this inventory's scope (ADR-0019).
+contract-enum cdb_status
+contract-enum cdb_value_type
+contract-enumval cdb_status 0 CDB_OK = 0
+contract-enumval cdb_status 1 CDB_E_INVALID_ARG = -1
+contract-enumval cdb_status 10 CDB_E_IO = -10
+contract-enumval cdb_status 11 CDB_E_NOT_FOUND = -11
+contract-enumval cdb_status 12 CDB_E_READ_ONLY = -12
+contract-enumval cdb_status 13 CDB_E_CORRUPT = -13
+contract-enumval cdb_status 14 CDB_E_EXISTS = -14
+contract-enumval cdb_status 15 CDB_E_SCHEMA = -15
+contract-enumval cdb_status 16 CDB_E_BUSY = -16
+contract-enumval cdb_status 17 CDB_E_COLLISION = -17
+contract-enumval cdb_status 18 CDB_E_TIMEOUT = -18
+contract-enumval cdb_status 19 CDB_E_OUT_OF_BUDGET = -19
+contract-enumval cdb_status 2 CDB_E_BUFFER_TOO_SMALL = -2
+contract-enumval cdb_status 20 CDB_E_SECURITY = -20
+contract-enumval cdb_status 3 CDB_E_TRUNCATED = -3
+contract-enumval cdb_status 4 CDB_E_MALFORMED = -4
+contract-enumval cdb_status 5 CDB_E_NOT_CANONICAL = -5
+contract-enumval cdb_status 6 CDB_E_OVERFLOW = -6
+contract-enumval cdb_status 7 CDB_E_DEPTH = -7
+contract-enumval cdb_status 8 CDB_E_STATE = -8
+contract-enumval cdb_status 9 CDB_E_UNSUPPORTED = -9
+contract-enumval cdb_value_type 0 CDB_TYPE_NULL
+contract-enumval cdb_value_type 1 CDB_TYPE_BOOL
+contract-enumval cdb_value_type 10 CDB_TYPE_ARRAY
+contract-enumval cdb_value_type 11 CDB_TYPE_OBJECT
+contract-enumval cdb_value_type 12 CDB_TYPE_VECTOR
+contract-enumval cdb_value_type 13 CDB_TYPE_BLOB_REF
+contract-enumval cdb_value_type 14 CDB_TYPE_COLLATED_STRING
+contract-enumval cdb_value_type 15 CDB_TYPE_UNKNOWN
+contract-enumval cdb_value_type 2 CDB_TYPE_INT
+contract-enumval cdb_value_type 3 CDB_TYPE_F64
+contract-enumval cdb_value_type 4 CDB_TYPE_F32
+contract-enumval cdb_value_type 5 CDB_TYPE_TIMESTAMP
+contract-enumval cdb_value_type 6 CDB_TYPE_REF
+contract-enumval cdb_value_type 7 CDB_TYPE_STRING
+contract-enumval cdb_value_type 8 CDB_TYPE_BINARY
+contract-enumval cdb_value_type 9 CDB_TYPE_DECIMAL
+enum cdb_conn_durability
+enumval cdb_conn_durability 0 CDB_CONN_DURABILITY_DEFAULT = 0
+enumval cdb_conn_durability 1 CDB_CONN_DURABILITY_FULL
+enumval cdb_conn_durability 2 CDB_CONN_DURABILITY_NORMAL
+enumval cdb_conn_durability 3 CDB_CONN_DURABILITY_OFF
+field cdb_conn_config 0 unsigned create
+field cdb_conn_config 1 unsigned page_log2
+field cdb_conn_config 2 cdb_conn_durability durability
+field cdb_conn_config 3 unsigned max_open_stores
+field cdb_conn_config 4 size_t max_record_bytes
+field cdb_query_error 0 cdb_status code
+field cdb_query_error 1 uint32_t line
+field cdb_query_error 2 uint32_t column
+field cdb_query_error 3 char message [ CDB_QUERY_ERR_MSG_CAP ]
+func cdb_status cdb_conn_close ( cdb_conn * c )
+func cdb_status cdb_conn_open ( cdb_conn * * out , const cdb_env * env , const char * base , const cdb_conn_config * cfg )
+func cdb_status cdb_conn_query ( cdb_conn * c , const char * cmbql , size_t len , cdb_query * * out , cdb_query_error * err )
+func cdb_status cdb_conn_tx_abort ( cdb_conn * c )
+func cdb_status cdb_conn_tx_begin ( cdb_conn * c , cdb_conn_durability durability )
+func cdb_status cdb_conn_tx_commit ( cdb_conn * c )
+func cdb_status cdb_query_bind ( cdb_query * q , uint32_t index , const char * name , size_t name_len , const cdb_value * value )
+func cdb_status cdb_query_close ( cdb_query * q )
+func cdb_status cdb_query_column ( const cdb_query * q , size_t i , cdb_value_type * kind , const void * * data , size_t * len )
+func cdb_status cdb_query_next ( cdb_query * q , int * has_row )
+func const char * cdb_abi_version ( void )
+func size_t cdb_query_column_count ( const cdb_query * q )
+macro CDB_ABI_VERSION = ( ( CDB_ABI_VERSION_MAJOR * 10000 ) + ( CDB_ABI_VERSION_MINOR * 100 ) + CDB_ABI_VERSION_PATCH )
+macro CDB_ABI_VERSION_MAJOR = 0
+macro CDB_ABI_VERSION_MINOR = 2
+macro CDB_ABI_VERSION_PATCH = 0
+macro CDB_QUERY_ERR_MSG_CAP = 128u
+opaque cdb_conn
+opaque cdb_query
+struct cdb_conn_config
+struct cdb_query_error
