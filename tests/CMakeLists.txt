@@ -373,3 +373,27 @@ set_tests_properties("combolite-core:test_facade_query_chaos" PROPERTIES
   LABELS "combolite-core"
   ENVIRONMENT "CDB_FACADE_QUERY_CHAOS=1"
   WILL_FAIL TRUE)
+
+# --- ADR-0019 F2: public ABI stability + versioning + reference example ---
+# Version macro<->runtime consistency, version lock 0.2.0, and public-struct
+# binary layout lock (sizeof/offsetof). Public-header-only.
+cdb_add_test(test_abi_version)
+
+# The canonical open->query->iterate->close reference example (public-header-only
+# embedding region + an engine-seeded synthetic fixture); built as its own
+# program so the documented example cannot rot. Inherits ASan+UBSan via combolite.
+add_executable(facade_quickstart examples/facade_quickstart.c)
+target_link_libraries(facade_quickstart PRIVATE combolite)
+target_include_directories(facade_quickstart PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(facade_quickstart PRIVATE ${CDB_WARNINGS})
+
+# Runs the quickstart binary and asserts exit 0 (AC7).
+cdb_add_test(test_facade_example)
+target_compile_definitions(test_facade_example PRIVATE
+  CDB_QUICKSTART_BIN="$<TARGET_FILE:facade_quickstart>")
+add_dependencies(test_facade_example facade_quickstart)
+
+# Drives tools/check_abi_inventory.sh hermetically in a temp copy (freshness,
+# wiring, red->green, no-new-public-symbols). Needs the repo root.
+cdb_add_test(test_abi_inventory)
+target_compile_definitions(test_abi_inventory PRIVATE CDB_FACADE_SRCDIR="${PROJECT_SOURCE_DIR}")
