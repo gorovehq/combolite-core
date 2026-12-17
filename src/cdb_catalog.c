@@ -33,6 +33,7 @@
 #define KEY_FIELD_BY_NAME 0x04u
 #define KEY_FIELD_BY_ID 0x05u
 #define KEY_NEXT_ID 0x06u /* the object-ID counter, also kept in the body */
+#define KEY_WRAPPED_KEK 0x0Bu /* singleton: the KEK wrapped under the master key (G4, 14.3.3) */
 
 #define KEY_MAX 128u /* longest key built here */
 #define REF_SIZE 16u /* two record page IDs: primary and mirror */
@@ -60,14 +61,14 @@ enum {
 /* Enclave directory record fields (spec 14.3.4). Fields 1, 2, 10, 11 are
  * F_KIND, F_ID, F_CREATED, F_FLAGS above. */
 enum {
-    FE_KEY_VERSIONS = 17, /* array of {1: version, 2: key reference} */
+    FE_KEY_VERSIONS = 17, /* array of {1: version, 2: key reference, 3: wrapped key} */
     FE_CUR_VERSION = 18,  /* current key version (an int) */
     FE_ROOT_PAGES = 19,   /* array of two ints: primary, mirror root page */
     FE_ROTATION = 20,     /* object {1: last rotated, 2: interval, 3: overdue} */
     FE_HELD_LOG = 21      /* held-log head page (an int) */
 };
 /* Sub-field IDs inside the nested objects of fields 17 and 20. */
-enum { FKV_VERSION = 1, FKV_REF = 2 };
+enum { FKV_VERSION = 1, FKV_REF = 2, FKV_WRAPPED = 3 };
 enum { FR_LAST = 1, FR_INTERVAL = 2, FR_OVERDUE = 3 };
 
 /* -------------------------------------------------------- keys */
@@ -706,6 +707,9 @@ static cdb_status encode_enclave(cdb_catalog *cat, const cdb_enclave_info *in, s
     cdb_value_write_int(&w, (int64_t)in->cur_version);
     cdb_value_field(&w, FKV_REF);
     cdb_value_write_string(&w, in->key_ref, in->key_ref_len);
+    /* 3: the enclave key wrapped under the master key (G4, ADR-0022). */
+    cdb_value_field(&w, FKV_WRAPPED);
+    cdb_value_write_binary(&w, in->wrapped_key, CDB_WRAPPED_KEY_SIZE);
     cdb_value_end_object(&w);
     cdb_value_end_array(&w);
     cdb_value_field(&w, FE_CUR_VERSION);
@@ -836,14 +840,23 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
                 return CDB_E_CORRUPT;
             memcpy(out->key_ref, kv.payload, kv.payload_len);
             out->key_ref_len = kv.payload_len;
+            /* 3: the wrapped key (G4, ADR-0022). Required: open unwraps it under
+             * the master key, so a current version without it is corrupt. */
+            if ((s = cdb_value_object_get(&entry, o, FKV_WRAPPED, &kv, &found)) != CDB_OK)
+                return s;
+            if (!found || kv.type != CDB_TYPE_BINARY || kv.payload_len != CDB_WRAPPED_KEY_SIZE)
+                return CDB_E_CORRUPT;
+            memcpy(out->wrapped_key, kv.payload, CDB_WRAPPED_KEY_SIZE);
+            out->has_wrapped = 1;
         }
     }
-    if (out->key_ref_len == 0)
-        return CDB_E_CORRUPT; /* the current key version has no reference */
+    if (out->key_ref_len == 0 || !out->has_wrapped)
+        return CDB_E_CORRUPT; /* the current key version has no reference / wrapped key */
     return CDB_OK;
 }
 
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
+                                      const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
                                       uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
                                       uint64_t *id)
@@ -855,7 +868,7 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     key k;
     cdb_status s;
 
-    if (id == NULL || key_ref == NULL || key_ref_len == 0
+    if (id == NULL || key_ref == NULL || key_ref_len == 0 || wrapped_key == NULL
         || key_ref_len > CDB_ENCLAVE_KEYREF_MAX || rotate_overdue > 3u)
         return CDB_E_INVALID_ARG;
     if ((s = ensure_created(cat)) != CDB_OK)
@@ -868,6 +881,8 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     info.cur_version = 1;
     memcpy(info.key_ref, key_ref, key_ref_len);
     info.key_ref_len = key_ref_len;
+    memcpy(info.wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
+    info.has_wrapped = 1;
     info.rotate_last = now_ns; /* creation time until the first rotation (14.3.4) */
     info.rotate_interval = rotate_interval;
     info.rotate_overdue = rotate_overdue;
@@ -912,6 +927,40 @@ cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_in
     if ((s = decode_enclave(cat, p, len, out)) != CDB_OK)
         return s;
     return out->id == id ? CDB_OK : CDB_E_CORRUPT;
+}
+
+cdb_status cdb_catalog_put_wrapped_kek(cdb_catalog *cat,
+                                       const uint8_t wrapped_kek[CDB_WRAPPED_KEY_SIZE])
+{
+    key k;
+    cdb_status s;
+    if (wrapped_kek == NULL)
+        return CDB_E_INVALID_ARG;
+    if ((s = ensure_created(cat)) != CDB_OK)
+        return s;
+    k.b[0] = (uint8_t)KEY_WRAPPED_KEK;
+    k.n = 1;
+    if ((s = put_both(cat, &k, wrapped_kek, CDB_WRAPPED_KEY_SIZE)) != CDB_OK)
+        return s;
+    return finish(cat, cat->pager->catroot.next_object_id);
+}
+
+cdb_status cdb_catalog_get_wrapped_kek(cdb_catalog *cat, uint8_t wrapped_kek[CDB_WRAPPED_KEY_SIZE],
+                                       int *found)
+{
+    key k;
+    size_t vlen;
+    cdb_status s;
+    if (wrapped_kek == NULL || found == NULL)
+        return CDB_E_INVALID_ARG;
+    *found = 0;
+    k.b[0] = (uint8_t)KEY_WRAPPED_KEK;
+    k.n = 1;
+    if ((s = get_either(cat, &k, wrapped_kek, CDB_WRAPPED_KEY_SIZE, &vlen, found)) != CDB_OK)
+        return s;
+    if (*found && vlen != CDB_WRAPPED_KEY_SIZE)
+        return CDB_E_CORRUPT; /* a KEK singleton of the wrong size is corruption */
+    return CDB_OK;
 }
 
 /* Renaming to the current name is a no-op; to another store's name is

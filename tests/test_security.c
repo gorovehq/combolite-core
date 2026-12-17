@@ -538,6 +538,77 @@ static void test_master_key_rotation(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* G4 (ADR-0022) envelope proof: open unwraps the enclave key from the record
+ * under the KEK and never calls the key provider. Shown by making the enclave's
+ * provider key unresolvable (unset its env var) before reopen -- open still
+ * succeeds and the data decrypts. Pre-G4 (open resolved the provider URI) this
+ * failed closed, so the assertion is a red->green guard on exactly this change.
+ * The master key stays resolvable: the KEK is unwrapped under it. */
+static void test_enclave_open_is_provider_free(void)
+{
+    cdb_header h = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_provfree", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "provfree_data", 13));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    unsetenv("CDB_TEST_ENC"); /* the enclave key is no longer resolvable from the provider */
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_provfree", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    {
+        cdb_page_header ph;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
+        TEST_ASSERT_EQUAL_INT(13, ph.payload_len);
+        TEST_ASSERT_EQUAL_MEMORY("provfree_data", page + cdb_page_payload_offset(db.pager.fmt), 13);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    setenv("CDB_TEST_ENC", "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", 1);
+}
+
+/* G4 (ADR-0022): a master-key rotation re-wraps only the KEK (spec 12.4, O(1),
+ * enclave records untouched) and persists it. After a rotation the enclave still
+ * opens -- under the NEW master key, from the re-wrapped KEK -- with its provider
+ * key gone, so the open can only have come from the re-wrapped envelope. */
+static void test_master_key_rotation_reopen(void)
+{
+    cdb_header h = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_reopen", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "rotdata", 7));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_master_key(&db, "env://CDB_TEST_MK_NEW"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    unsetenv("CDB_TEST_ENC"); /* open must come from the re-wrapped KEK, not the provider */
+
+    cfg.master_key_uri = "env://CDB_TEST_MK_NEW";
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_reopen", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    {
+        cdb_page_header ph;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
+        TEST_ASSERT_EQUAL_INT(7, ph.payload_len);
+        TEST_ASSERT_EQUAL_MEMORY("rotdata", page + cdb_page_payload_offset(db.pager.fmt), 7);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    setenv("CDB_TEST_ENC", "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", 1);
+    cfg.master_key_uri = "env://CDB_TEST_MK"; /* restore for later tests */
+}
+
 static void test_enclave_key_rotation(void)
 {
     cdb_header h = settings();
@@ -1288,6 +1359,8 @@ int main(void)
     RUN_TEST(test_enclave_rotation_refuse_open);
     RUN_TEST(test_enclave_open_wrong_root_fails_closed);
     RUN_TEST(test_master_key_rotation);
+    RUN_TEST(test_enclave_open_is_provider_free);
+    RUN_TEST(test_master_key_rotation_reopen);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);
     RUN_TEST(test_rbac_authorization);

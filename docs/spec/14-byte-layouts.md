@@ -300,6 +300,7 @@ Each store's entry-ID counter is held in that store's catalog entry, not in the 
   | `08` | procedure ID + version (4 bytes, big-endian) | record reference: every version of a procedure (14.3.6) |
   | `09` | store ID + procedure ID | empty: a procedure in this catalog that depends on the store (14.3.6) |
   | `0A` | principal ID + role ID | empty: a grant of a role in this catalog to a principal (14.3.7) |
+  | `0B` | none | the database's key-encryption key (KEK), wrapped under the master key (12.3): a 40-byte AES-KW blob. A singleton; present once a database has provisioned a KEK (its first enclave). |
 
 - **Record pages.** Records live in pages of type `0x0004`. Each record is written twice, and a **record reference** is the two logical page IDs, 16 bytes.
 - **Store records** use the shared value encoding (14.6), with these field IDs:
@@ -345,13 +346,13 @@ The enclave directory is the public half of every enclave and joined store (12.8
   | 2 | ID |
   | 10 | creating commit |
   | 11 | flags; bit 0 = dropped |
-  | 17 | key versions: an array of objects `{1: version, 2: key reference}`, one for each version still in use (below), in increasing version order |
+  | 17 | key versions: an array of objects `{1: version, 2: key reference, 3: wrapped key}`, one for each version still in use (below), in increasing version order |
   | 18 | current key version: the version new writes use; it is in field 17 |
   | 19 | enclave root: an array of two logical page IDs, the primary and the mirror enclave root page (below) |
   | 20 | rotation: an object `{1: last rotated, 2: interval, 3: overdue response}` |
   | 21 | held log: the logical page ID of the held log's head page (14.4.10) |
 
-- **Key versions.** Each key reference (12.3) addresses that version's key, wrapped under the master key, in the external keystore. Rotating the key appends a version and makes it current. A version is removed from field 17 only once nothing uses it: no archive or overlay page, no journal record of any process, no held record (14.4.10), no keyed hash or dedup entry (14.16), and no tag or sealed reference in a joined store (14.13.2). A page or record whose key version is not in field 17 is corrupt.
+- **Key versions.** Each version object also carries sub-field 3, the **wrapped key**: that version's enclave key wrapped under the database's **key-encryption key (KEK)** (AES-KW, 40 bytes), persisted in the record. The KEK is a random per-database key, itself wrapped under the master key and stored once as catalog singleton `0B` (12.3). Opening an enclave unwraps the KEK under the master key, then unwraps the enclave key under the KEK — no key-provider round-trip, and the record alone cannot yield the key. The key reference (sub-field 2) is retained for provenance (12.6) but is not consulted on open. This replaces the earlier "wrapped under the master key, in the external keystore" model with an **envelope**: a master-key rotation re-wraps only the single KEK blob, never the enclave records (12.4). Rotating the enclave key appends a version and makes it current. A version is removed from field 17 only once nothing uses it: no archive or overlay page, no journal record of any process, no held record (14.4.10), no keyed hash or dedup entry (14.16), and no tag or sealed reference in a joined store (14.13.2). A page or record whose key version is not in field 17 is corrupt.
 - **Enclave root pages.** The two pages named in field 19 are in the domain's own encryption domain, encrypted under its current page subkey, and hold the roots of the domain's own catalog (14.3.5). The primary and the mirror are written alike, as the public catalog's body is (3.5); their logical IDs never change.
 - **Opening.** Opening an enclave or joined store fetches and unwraps the current key version and reads the primary root page, or the mirror when the primary is damaged. A key that does not authenticate either page is the wrong key: the open fails with `CDB_E_SECURITY` and nothing is cached.
 - **Rotation state** is public, so that it can be checked before any key is fetched:

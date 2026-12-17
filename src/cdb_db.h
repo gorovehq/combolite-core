@@ -591,6 +591,14 @@ typedef struct cdb_db {
     uint8_t integrity_key[32];
     int has_master_key;
     int has_integrity_key;
+    /* G4 (ADR-0022): the key-encryption key (KEK) envelope. Enclave keys are
+     * wrapped under this random per-database KEK (persisted in each directory
+     * record); the KEK itself is wrapped under the master key and persisted once
+     * (catalog singleton 0B). Master-key rotation re-wraps only that one blob, so
+     * it stays O(1) and never touches enclave records (spec 12.4). Loaded into
+     * memory at first enclave use (unwrapped under the master key). */
+    uint8_t kek[32];
+    int has_kek;
     uint8_t aead_alg;
     int is_production;
     cdb_key_provider_fn key_provider;

@@ -4389,6 +4389,97 @@ cdb_status db_enclave_unwrap_stored_key(const uint8_t master_key[CDB_CRYPTO_KEY_
     return CDB_OK;
 }
 
+/* G4 (ADR-0022): load the database key-encryption key (KEK) into db->kek by
+ * unwrapping the catalog's wrapped-KEK singleton (14.3.3 key 0B) under the master
+ * key. With create != 0 a fresh KEK is provisioned (random, wrapped under the
+ * master key, persisted as its own catalog commit) when none exists yet; with
+ * create == 0 a missing KEK is a fail-closed inconsistency. Fails closed
+ * (CDB_E_SECURITY) on a bad tag / wrong master key, emitting no key bytes.
+ * Idempotent: a KEK already in memory is reused. The provisioning commit is
+ * independent -- an orphan KEK (if a later enclave create fails) is harmless, as
+ * the next enclave reuses it. */
+static cdb_status db_kek_load(cdb_db *db, int create)
+{
+    uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
+    uint8_t raw[CDB_CRYPTO_KEY_SIZE];
+    int found = 0;
+    cdb_status s;
+
+    if (db->has_kek)
+        return CDB_OK;
+    if (!db->has_master_key)
+        return CDB_E_SECURITY;
+
+    s = cdb_catalog_get_wrapped_kek(&db->catalog, wrapped, &found);
+    if (s != CDB_OK)
+        return s;
+
+    if (!found) {
+        if (!create)
+            return CDB_E_SECURITY; /* an enclave exists but its KEK does not */
+        s = cdb_crypto_random_bytes_env(&db->env, raw, sizeof raw);
+        if (s == CDB_OK)
+            s = cdb_crypto_wrap_key(db->master_key, raw, wrapped);
+        /* CR3 discipline: verify the wrapped KEK unwraps back to the same bytes
+         * under the master key BEFORE persisting, so a KEK can never be stored in
+         * a form that will not open. Fails closed (CDB_E_SECURITY) on mismatch. */
+        if (s == CDB_OK) {
+            uint8_t back[CDB_CRYPTO_KEY_SIZE];
+            s = db_enclave_unwrap_stored_key(db->master_key, wrapped, back);
+            if (s == CDB_OK && !ct_bytes_equal(back, raw, sizeof raw))
+                s = CDB_E_SECURITY;
+            cdb_crypto_wipe(back, sizeof back);
+        }
+        if (s == CDB_OK)
+            s = cdb_catalog_put_wrapped_kek(&db->catalog, wrapped);
+        if (s == CDB_OK) {
+            memcpy(db->kek, raw, sizeof raw);
+            db->has_kek = 1;
+        }
+        cdb_crypto_wipe(raw, sizeof raw);
+        cdb_crypto_wipe(wrapped, sizeof wrapped);
+        return s;
+    }
+
+    s = db_enclave_unwrap_stored_key(db->master_key, wrapped, db->kek);
+    cdb_crypto_wipe(wrapped, sizeof wrapped);
+    if (s != CDB_OK)
+        return CDB_E_SECURITY;
+    db->has_kek = 1;
+    return CDB_OK;
+}
+
+/* G4 (ADR-0022): re-wrap the KEK under new_mk and persist the singleton, the only
+ * write a master-key rotation makes against enclave key material (spec 12.4: cheap
+ * and immediate, enclave records untouched). The KEK is loaded under the current
+ * (old) master key first when not already in memory; a database with no KEK yet
+ * (no enclaves) is a no-op. Fails closed without persisting on any error. */
+static cdb_status db_kek_rewrap(cdb_db *db, const uint8_t new_mk[CDB_CRYPTO_KEY_SIZE])
+{
+    uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
+    int found = 0;
+    cdb_status s;
+
+    if (!db->has_kek) {
+        s = cdb_catalog_get_wrapped_kek(&db->catalog, wrapped, &found);
+        if (s != CDB_OK)
+            return s;
+        if (!found)
+            return CDB_OK; /* no KEK (no enclaves): nothing to re-wrap */
+        s = db_enclave_unwrap_stored_key(db->master_key, wrapped, db->kek);
+        cdb_crypto_wipe(wrapped, sizeof wrapped);
+        if (s != CDB_OK)
+            return CDB_E_SECURITY;
+        db->has_kek = 1;
+    }
+
+    s = cdb_crypto_wrap_key(new_mk, db->kek, wrapped);
+    if (s == CDB_OK)
+        s = cdb_catalog_put_wrapped_kek(&db->catalog, wrapped);
+    cdb_crypto_wipe(wrapped, sizeof wrapped);
+    return s;
+}
+
 /* Keeps an enclave's key and derives its subkeys: the page subkey under
  * this session's salt, the others without one (spec 12.2, 14.2.8). */
 static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32])
@@ -4576,6 +4667,7 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     unsigned i;
     int free_idx = -1;
     uint8_t raw_key[32];
+    uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
     uint64_t now_ns, new_id = 0, commit_seq, rp = 0, rm = 0;
     size_t ref_len;
     cdb_status s;
@@ -4585,8 +4677,15 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     ref_len = strlen(key_ref);
     if (ref_len == 0 || ref_len > CDB_ENCLAVE_KEYREF_MAX)
         return CDB_E_INVALID_ARG;
-    if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
+    /* Encryption needs the master key and its session salt (12.1); G4 (ADR-0022)
+     * wraps the enclave key under the KEK, which is itself under the master key,
+     * so the master key must be present, not merely the salt. */
+    if (!db->has_salt || !db->has_master_key)
         return CDB_E_SECURITY;
+    /* Provision/load the KEK before anything persists (its own commit); the
+     * enclave key is then wrapped under it (ADR-0022 envelope). */
+    if ((s = db_kek_load(db, 1)) != CDB_OK)
+        return s;
 
     /* A free in-memory slot and a resolvable key are both required before the
      * directory record is committed, so a failure persists nothing. The key
@@ -4617,6 +4716,16 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     new_id = cdb_catalog_next_store_id(&db->catalog);
     commit_seq = db->pager.hs.record.committed_seq + 1;
 
+    /* G4 (ADR-0022): wrap the enclave key under the KEK (AES-KW, ADR-0019) for
+     * persistence in the directory record. Done before the key is wiped; the
+     * wrapped blob carries no secret the KEK (itself master-wrapped) does not
+     * already protect, and a master-key rotation never has to rewrite it. */
+    s = cdb_crypto_wrap_key(db->kek, raw_key, wrapped);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        return s;
+    }
+
     /* Open the domain in memory first, so the root pages encrypt under its page
      * subkey (the pager's key callback reads the live slot). */
     db->enclaves[free_idx].enclave_id = new_id;
@@ -4624,18 +4733,21 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     s = enclave_set_key(db, free_idx, raw_key);
     cdb_crypto_wipe(raw_key, sizeof raw_key);
     if (s != CDB_OK) {
+        cdb_crypto_wipe(wrapped, sizeof wrapped);
         cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
         return s;
     }
     db->enclaves[free_idx].in_use = 1;
 
     /* Write the two enclave root pages (14.3.5), then the directory record that
-     * names them in field 19 (14.3.4), as one archive commit. The catalog's
-     * commit flushes the dirty root pages with the record. */
+     * names them in field 19 (14.3.4) and persists the wrapped key, as one
+     * archive commit. The catalog's commit flushes the dirty root pages with the
+     * record. */
     s = enclave_write_roots(db, new_id, commit_seq, &rp, &rm);
     if (s == CDB_OK)
-        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, rotate_interval,
+        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, wrapped, rotate_interval,
                                        rotate_overdue, now_ns, rp, rm, &new_id);
+    cdb_crypto_wipe(wrapped, sizeof wrapped);
     s = finish_archive_op(db, s);
     if (s != CDB_OK) {
         /* Nothing committed: discard the opened domain so a retry is clean. */
@@ -4723,7 +4835,10 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
 
     if (db == NULL || enclave_id == 0)
         return CDB_E_INVALID_ARG;
-    if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
+    /* Encryption needs the master key and its session salt (12.1); G4 (ADR-0022)
+     * unwraps the stored enclave key under the master key, so the master key must
+     * be present. */
+    if (!db->has_salt || !db->has_master_key)
         return CDB_E_SECURITY;
     if (!db->has_catalog)
         return CDB_E_STATE;
@@ -4748,11 +4863,18 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
     if (idx == -1)
         return CDB_E_OVERFLOW;
 
-    /* Fetch and derive the key the record names (14.3.4, 12.3). */
-    s = cdb_crypto_resolve_key(rec.key_ref, db->is_production, db->key_provider,
-                               db->key_provider_ctx, raw_key);
+    /* G4 (ADR-0022): the record persists the enclave key wrapped under the KEK
+     * (14.3.4 field 17 sub-field 3). Load the KEK (unwrapped under the master key;
+     * must already exist for an enclave to exist), then unwrap the enclave key
+     * under it (ADR-0019 KW primitive) -- no provider round-trip. A bad ICV /
+     * wrong master key or missing KEK fails closed (CDB_E_SECURITY) emitting no
+     * key bytes. decode_enclave already requires the wrapped key. */
+    s = db_kek_load(db, 0);
     if (s != CDB_OK)
         return s;
+    s = db_enclave_unwrap_stored_key(db->kek, rec.wrapped_key, raw_key);
+    if (s != CDB_OK)
+        return CDB_E_SECURITY;
     db->enclaves[idx].enclave_id = enclave_id;
     db->enclaves[idx].key_version = rec.cur_version;
     s = enclave_set_key(db, idx, raw_key);
@@ -4853,8 +4975,7 @@ cdb_status cdb_db_rotate_master_key(cdb_db *db, const char *new_master_key_uri)
 static cdb_status db_rotate_master_key_in(cdb_db *db, const char *new_master_key_uri)
 {
     uint8_t new_mk[32];
-    uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
-    unsigned i;
+    uint8_t new_integrity[32];
     cdb_status s;
 
     if (db == NULL || new_master_key_uri == NULL)
@@ -4865,41 +4986,35 @@ static cdb_status db_rotate_master_key_in(cdb_db *db, const char *new_master_key
     if (s != CDB_OK)
         return s;
 
-    /* Verify re-wrapping for all active enclaves under the new master key, and
-     * (CR3, audit #72) read it straight back with the in-core keystore unwrap
-     * caller. The wrap+unwrap round-trip is the keystore read-path counterpart
-     * to cdb_crypto_wrap_key: if a wrapped enclave key does not unwrap to
-     * the original under new_mk, rotation fails closed (CDB_E_SECURITY) BEFORE
-     * new_mk is committed, so a persisted key can never become unreadable. */
-    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
-        if (db->enclaves[i].in_use) {
-            uint8_t back[32];
-            s = cdb_crypto_wrap_key(new_mk, db->enclaves[i].enclave_key, wrapped);
-            if (s == CDB_OK)
-                s = db_enclave_unwrap_stored_key(new_mk, wrapped, back);
-            if (s == CDB_OK && !ct_bytes_equal(back, db->enclaves[i].enclave_key, 32))
-                s = CDB_E_SECURITY;
-            cdb_crypto_wipe(back, sizeof back);
-            if (s != CDB_OK) {
-                cdb_crypto_wipe(new_mk, sizeof new_mk);
-                cdb_crypto_wipe(wrapped, sizeof wrapped);
-                return s;
-            }
-        }
-    }
-    cdb_crypto_wipe(wrapped, sizeof wrapped);
-
-    /* Derive new integrity key */
-    s = cdb_crypto_derive_subkey(new_mk, CDB_SUBKEY_INTEGRITY, NULL, db->integrity_key);
+    /* Derive the new integrity key into a temp first (pure HKDF), so the only
+     * step after the durable KEK re-wrap below is an in-memory swap that cannot
+     * fail -- no window where the KEK is persisted under the new master but the
+     * session still runs on the old one. */
+    s = cdb_crypto_derive_subkey(new_mk, CDB_SUBKEY_INTEGRITY, NULL, new_integrity);
     if (s != CDB_OK) {
         cdb_crypto_wipe(new_mk, sizeof new_mk);
         return s;
     }
 
+    /* G4 (ADR-0022) KEK envelope: re-wrap the single KEK under the new master key
+     * and persist it (14.3.3 key 0B) -- the ONLY durable write a master-key
+     * rotation makes against key material, O(1), enclave records untouched (spec
+     * 12.4: cheap and immediate). Done while db->master_key is still the old key
+     * (db_kek_rewrap loads the KEK under it), and it fails closed BEFORE the new
+     * key is adopted, so a persisted enclave key can never become unreadable. */
+    s = db_kek_rewrap(db, new_mk);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe(new_mk, sizeof new_mk);
+        cdb_crypto_wipe(new_integrity, sizeof new_integrity);
+        return s;
+    }
+
     memcpy(db->master_key, new_mk, 32);
+    memcpy(db->integrity_key, new_integrity, 32);
     db->has_master_key = 1;
     db->has_integrity_key = 1;
     cdb_crypto_wipe(new_mk, sizeof new_mk);
+    cdb_crypto_wipe(new_integrity, sizeof new_integrity);
 
     /* Update pager */
     cdb_pager_set_crypto(&db->pager, db->aead_alg, db->master_key, db->integrity_key,

@@ -14,6 +14,7 @@
 #ifndef CDB_CATALOG_H
 #define CDB_CATALOG_H
 
+#include "combolite/cdb_crypto.h" /* CDB_WRAPPED_KEY_SIZE (enclave wrapped key) */
 #include "cdb_index.h"
 #include "cdb_pager.h"
 
@@ -81,6 +82,13 @@ typedef struct cdb_enclave_info {
     uint32_t cur_version;    /* current key version (field 18) */
     char key_ref[CDB_ENCLAVE_KEYREF_MAX + 1]; /* current version's key reference (field 17) */
     size_t key_ref_len;                       /* not zero-terminated: use this */
+    /* G4 (ADR-0022, Fork B): the current version's enclave key WRAPPED under the
+     * database master key (AES-KW, ADR-0019), persisted in the record so open
+     * unwraps under the master key -- no provider round-trip and the record alone
+     * cannot yield the key. Deviates from spec 14.3.4's "in the external keystore";
+     * the key_ref is kept for provenance (12.6) but is not consulted on open. */
+    uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]; /* field 17 version object, sub-field 3 */
+    int has_wrapped;                           /* 1 iff wrapped_key is set/decoded */
     uint64_t root_primary;    /* field 19[0]: primary enclave root page; 0 = none yet */
     uint64_t root_mirror;     /* field 19[1]: mirror enclave root page; 0 = none yet */
     uint64_t rotate_last;     /* field 20.1: last rotated, ns since epoch */
@@ -155,10 +163,20 @@ uint64_t cdb_catalog_next_store_id(const cdb_catalog *cat);
  * writes those pages in the same archive commit (0 means none yet). get decodes
  * the record; CDB_E_NOT_FOUND for an ID that is not an enclave. */
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
+                                      const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
                                       uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
                                       uint64_t *id);
 cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_info *out);
+/* G4 (ADR-0022): the key-encryption key (KEK) envelope. The database's single KEK
+ * wraps every enclave key; the KEK itself is stored once, wrapped under the master
+ * key, as a catalog singleton (body key 0B). put replaces it and commits; get reads
+ * it (found = 0 when the database has none yet). A master-key rotation re-wraps only
+ * this one blob, so enclave records are never touched (spec 12.4). */
+cdb_status cdb_catalog_put_wrapped_kek(cdb_catalog *cat,
+                                       const uint8_t wrapped_kek[CDB_WRAPPED_KEY_SIZE]);
+cdb_status cdb_catalog_get_wrapped_kek(cdb_catalog *cat, uint8_t wrapped_kek[CDB_WRAPPED_KEY_SIZE],
+                                       int *found);
 /* Replaces a vector collection's settings and commits immediately. */
 cdb_status cdb_catalog_set_vector(cdb_catalog *cat, uint64_t store_id, const void *settings,
                                   size_t len);

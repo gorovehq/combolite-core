@@ -66,6 +66,8 @@ The header records a **reference** to each key, never the key material itself. A
 
 The library ships with a set of providers. Applications can register further providers through a hook, using the same pattern as the embedding hook (Section 8.7).
 
+**Key-encryption key (KEK) envelope.** A database that has enclaves holds one random **key-encryption key (KEK)**. Each enclave key is wrapped under the KEK and the wrapped blob is persisted in the enclave's directory record (14.3.4). The KEK itself is wrapped under the **master key** and persisted once, as a catalog singleton (14.3.3 key `0B`). The provider reference resolves the **master key** only; enclave keys are never fetched from the provider on open — they are unwrapped from the record under the KEK (which is unwrapped under the master key once per session). This gives at-rest protection of every enclave key under the master key, a provider-free open path, and an O(1) master-key rotation (12.4).
+
 **`file://` keys are allowed for development only.** Whenever one is in use, the library **warns loudly and repeatedly**, so that key files don't end up in repositories:
 
 - it warns every time the database is opened;
@@ -74,7 +76,7 @@ The library ships with a set of providers. Applications can register further pro
 
 ### 12.4 Key rotation
 
-- **Master key.** Rotating the master key re-wraps the enclave keys under the new master key. Pages are not touched, so the rotation is cheap and immediate.
+- **Master key.** Rotating the master key re-wraps the **KEK** (12.3) under the new master key — a single blob (catalog singleton `0B`), not every enclave key. The enclave directory records and pages are not touched, so the rotation is **O(1), cheap and immediate**, whatever the number of enclaves. (Operators follow a dual-valid window — the old master key stays accepted until the re-wrap is confirmed durable — so a crash mid-rotation never strands an enclave.)
 - **Rotation timers.** The master key is subject to a **rotation timer**, so that operators follow best practice on key rotation.
   - The rotation interval is **configurable**, with a default.
   - What happens when rotation is overdue is also **configurable**, so that it matches the operator's standards. Possible responses are to warn, to refuse writes, or to refuse to open.
