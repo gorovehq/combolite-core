@@ -11,6 +11,7 @@
  * transaction and journal a record; cdb_link_apply writes the rows at
  * commit and must never fail for logical reasons. Journal records go to the
  * link store with entry ID 0; the payload names the link. */
+#include <stdio.h>
 #include <string.h>
 
 #include "cdb_doc.h"
@@ -49,7 +50,105 @@ int cdb_link_is_store(cdb_db *db, uint64_t store)
                 ls->store_id = id;
         }
     }
-    return store != 0 && store == ls->store_id;
+    if (store != 0 && store == ls->store_id)
+        return 1;
+    /* M27 CR5 option B: a private per-enclave link store is also a link store, so
+     * apply dispatch routes its records to cdb_link_apply. It is recognised only
+     * while its enclave is open (its id is cached in the slot then) -- which is
+     * exactly the invariant that a sealed record is applied only by a key-holding
+     * session (recovery defers a domained record it cannot decrypt, spec 5.9.5). */
+    if (store != 0) {
+        unsigned i;
+        for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++)
+            if (db->enclaves[i].in_use && db->enclaves[i].link_store_id == store)
+                return 1;
+    }
+    return 0;
+}
+
+/* M27 CR5 option B: the sealed per-enclave link store for an OPEN enclave. Returns
+ * its in-slot cdb_link_store (opening the two domain-stamped indexes on first use),
+ * or NULL in *out with CDB_E_NOT_FOUND when `create` is 0 and none exists yet.
+ * CDB_E_SECURITY if the enclave is not open (its key is needed to seal/read it).
+ * On create it allocates a domained link store, persists its id in the enclave's
+ * directory record, and binds both indexes to the enclave domain so every page the
+ * store writes is encrypted at rest (edge existence, type and topology hidden). */
+static cdb_status enclave_link_store(cdb_db *db, uint64_t enclave_id, int create,
+                                     struct cdb_link_store **out)
+{
+    struct cdb_link_store *ls;
+    cdb_store_info info;
+    unsigned i;
+    int slot = -1;
+    cdb_status s;
+
+    *out = NULL;
+    if (enclave_id == 0 || !db->has_catalog)
+        return CDB_E_INVALID_ARG;
+    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++)
+        if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == enclave_id) {
+            slot = (int)i;
+            break;
+        }
+    if (slot < 0)
+        return CDB_E_SECURITY; /* the enclave is not open: no key to seal/read with */
+    ls = &db->enclaves[slot].priv_links;
+    if (ls->open) {
+        *out = ls;
+        return CDB_OK;
+    }
+    if (!db->enclaves[slot].link_store_id) {
+        char name[32];
+        int n;
+        uint64_t id;
+        if (!create)
+            return CDB_E_NOT_FOUND;
+        /* A per-enclave reserved name ('$' marks a link store) unique in the public
+         * catalog; only the store's id is used afterwards (via the slot cache). */
+        n = snprintf(name, sizeof name, "$elink:%llu", (unsigned long long)enclave_id);
+        if (n < 0 || (size_t)n >= sizeof name)
+            return CDB_E_CORRUPT;
+        if ((s = cdb_catalog_create_store_domained(&db->catalog, name, (size_t)n, CDB_MODEL_LINK,
+                                                   enclave_id, &id))
+            != CDB_OK)
+            return s;
+        if ((s = cdb_catalog_set_enclave_link_store(&db->catalog, enclave_id, id)) != CDB_OK)
+            return s;
+        db->enclaves[slot].link_store_id = id;
+    }
+    ls->store_id = db->enclaves[slot].link_store_id;
+    ls->looked = 1;
+    if ((s = cdb_catalog_get_store(&db->catalog, ls->store_id, &info)) != CDB_OK)
+        return s;
+    if (info.head_root && info.rev_root) {
+        if ((s = cdb_index_open(&ls->fwd, &db->pager, info.head_root, &db->cfg.catalog_work))
+                != CDB_OK
+            || (s = cdb_index_open(&ls->rev, &db->pager, info.rev_root, &db->cfg.catalog_work))
+                   != CDB_OK)
+            return s;
+    } else {
+        if (!create)
+            return CDB_E_NOT_FOUND;
+        if ((s = cdb_index_create(&ls->fwd, &db->pager, ls->store_id,
+                                  CDB_INDEX_FLAG_UNIQUE | CDB_INDEX_FLAG_PREFIX,
+                                  &db->cfg.catalog_work))
+                != CDB_OK
+            || (s = cdb_index_create(&ls->rev, &db->pager, ls->store_id,
+                                     CDB_INDEX_FLAG_UNIQUE | CDB_INDEX_FLAG_PREFIX,
+                                     &db->cfg.catalog_work))
+                   != CDB_OK
+            || (s = cdb_catalog_stage_pool(&db->catalog, ls->store_id, ls->fwd.root, ls->rev.root,
+                                           0))
+                   != CDB_OK)
+            return s;
+    }
+    /* Seal: bind both indexes to the enclave domain so cdb_pager_write encrypts
+     * every node/overflow page the store writes (CR5 domain-stamp, spec 1.4/4.4). */
+    cdb_index_set_domain(&ls->fwd, db, enclave_id);
+    cdb_index_set_domain(&ls->rev, db, enclave_id);
+    ls->open = 1;
+    *out = ls;
+    return CDB_OK;
 }
 
 /* Opens the link store's indexes. CDB_E_NOT_FOUND when there are no links
@@ -309,8 +408,10 @@ static int parse(const uint8_t op, const uint8_t *p, size_t len, txrec *r)
     return 0;
 }
 
-/* The open transaction's link record at or after *off; *done at the end. */
-static cdb_status tx_next(cdb_db *db, uint64_t *off, txrec *r, int *done)
+/* The open transaction's link record for `store_id` at or after *off; *done at
+ * the end. store_id selects which link store's records to see -- the public
+ * $links or an enclave's private store (M27 CR5 option B). */
+static cdb_status tx_next(cdb_db *db, uint64_t store_id, uint64_t *off, txrec *r, int *done)
 {
     *done = 0;
     while (*off < db->journal.end) {
@@ -321,7 +422,7 @@ static cdb_status tx_next(cdb_db *db, uint64_t *off, txrec *r, int *done)
             return s;
         *off = next;
         if (rec.kind == CDB_RECORD_DATA && rec.tx_id == db->tx_id && !cdb_tx_dropped(db, at)
-            && rec.store_id == db->links.store_id && rec.payload_len >= 1
+            && rec.store_id == store_id && rec.payload_len >= 1
             && parse(rec.payload[0], rec.payload + 1, rec.payload_len - 1u, r))
             return CDB_OK;
     }
@@ -363,7 +464,8 @@ static void stage_link_key(uint8_t *k, uint64_t type, cdb_ref s, cdb_ref t)
  * transaction's own records for the pair, in order. The state changes
  * mirror cdb_link_apply: a create makes a never-linked or removed pair live,
  * an unlink makes a live pair removed; reinforce changes no state. */
-static cdb_status tx_state(cdb_db *db, uint64_t type, cdb_ref s, cdb_ref t, int *state)
+static cdb_status tx_state(cdb_db *db, struct cdb_link_store *ls, uint64_t store_id, uint64_t type,
+                           cdb_ref s, cdb_ref t, int *state)
 {
     cdb_link l;
     uint64_t off = db->tx_start, st_entry;
@@ -373,8 +475,7 @@ static cdb_status tx_state(cdb_db *db, uint64_t type, cdb_ref s, cdb_ref t, int 
     uint8_t lk[STAGE_LINK_LEN];
 
     stage_link_key(lk, type, s, t);
-    if ((st = cdb_stage_idx_get(db, db->links.store_id, 0, lk, sizeof lk, &st_entry, &st_live,
-                                &st_found))
+    if ((st = cdb_stage_idx_get(db, store_id, 0, lk, sizeof lk, &st_entry, &st_live, &st_found))
         != CDB_OK)
         return st;
     if (st_found) {
@@ -382,14 +483,14 @@ static cdb_status tx_state(cdb_db *db, uint64_t type, cdb_ref s, cdb_ref t, int 
         return CDB_OK;
     }
 
-    if ((st = row_get(&db->links, type, s, t, &l, &found)) != CDB_OK)
+    if ((st = row_get(ls, type, s, t, &l, &found)) != CDB_OK)
         return st;
     *state = found ? state_of(&l) : NONE;
     if (!db->stage_idx_overflow)
         return CDB_OK;
 
     for (;;) {
-        if ((st = tx_next(db, &off, &r, &done)) != CDB_OK || done)
+        if ((st = tx_next(db, store_id, &off, &r, &done)) != CDB_OK || done)
             return st;
         if (!same_pair(&r, type, s, t))
             continue;
@@ -406,10 +507,9 @@ static cdb_status tx_state(cdb_db *db, uint64_t type, cdb_ref s, cdb_ref t, int 
  * tx_state, since this transaction may have removed it), then links this
  * transaction created (which are not in the indexes yet). Used for the
  * cardinality checks and for refuse-on-delete. */
-static cdb_status any_live(cdb_db *db, int direction, cdb_ref e, uint64_t type, int refuse_only,
-                           int *any)
+static cdb_status any_live(cdb_db *db, struct cdb_link_store *ls, uint64_t store_id, int direction,
+                           cdb_ref e, uint64_t type, int refuse_only, int *any)
 {
-    struct cdb_link_store *ls = &db->links;
     cdb_index *ix = direction == CDB_LINK_IN ? &ls->rev : &ls->fwd;
     cdb_link_type_info ti;
     uint8_t prefix[CDB_REF_LEN + 8u], pos[KEY_LEN];
@@ -441,7 +541,8 @@ static cdb_status any_live(cdb_db *db, int direction, cdb_ref e, uint64_t type, 
                     return s;
                 counts = ti.on_delete == CDB_LINK_ON_DELETE_REFUSE;
             }
-            if (counts && (s = tx_state(db, l.type, l.source, l.target, &state)) != CDB_OK)
+            if (counts && (s = tx_state(db, ls, store_id, l.type, l.source, l.target, &state))
+                              != CDB_OK)
                 return s;
             if (counts && state == LIVE) {
                 *any = 1;
@@ -474,7 +575,9 @@ static cdb_status any_live(cdb_db *db, int direction, cdb_ref e, uint64_t type, 
                             return s;
                         counts = (ti.on_delete == CDB_LINK_ON_DELETE_REFUSE);
                     }
-                    if (counts && (s = tx_state(db, r_type, r_source, r_target, &state)) != CDB_OK)
+                    if (counts
+                        && (s = tx_state(db, ls, store_id, r_type, r_source, r_target, &state))
+                               != CDB_OK)
                         return s;
                     if (counts && state == LIVE) {
                         *any = 1;
@@ -489,7 +592,7 @@ static cdb_status any_live(cdb_db *db, int direction, cdb_ref e, uint64_t type, 
 
     for (;;) {
         cdb_ref end;
-        if ((s = tx_next(db, &off, &r, &done)) != CDB_OK || done)
+        if ((s = tx_next(db, store_id, &off, &r, &done)) != CDB_OK || done)
             return s;
         end = direction == CDB_LINK_IN ? r.target : r.source;
         if (r.op != CDB_OP_LINK || r.mode != MODE_CREATE || !same_ref(end, e)
@@ -501,7 +604,7 @@ static cdb_status any_live(cdb_db *db, int direction, cdb_ref e, uint64_t type, 
             if (ti.on_delete != CDB_LINK_ON_DELETE_REFUSE)
                 continue;
         }
-        if ((s = tx_state(db, r.type, r.source, r.target, &state)) != CDB_OK)
+        if ((s = tx_state(db, ls, store_id, r.type, r.source, r.target, &state)) != CDB_OK)
             return s;
         if (state == LIVE) {
             *any = 1;
@@ -652,8 +755,8 @@ static cdb_status tx_ready(cdb_db *db, uint64_t type, cdb_link_type_info *ti)
 /* Journals a LINK record. The time is fixed here, when the change is made
  * (the environment's clock, else the caller's value), so replay writes the
  * same time again. */
-static cdb_status put_link(cdb_db *db, uint8_t mode, uint64_t type, cdb_ref source, cdb_ref target,
-                           float weight, int64_t time)
+static cdb_status put_link(cdb_db *db, uint64_t store_id, uint8_t mode, uint64_t type,
+                           cdb_ref source, cdb_ref target, float weight, int64_t time)
 {
     uint8_t p[LINK_PAYLOAD];
     uint32_t bits;
@@ -669,7 +772,7 @@ static cdb_status put_link(cdb_db *db, uint8_t mode, uint64_t type, cdb_ref sour
     memcpy(&bits, &weight, sizeof bits);
     cdb_store_u32(p + 9 + 2 * CDB_REF_LEN, bits, CDB_ORDER_BIG);
     cdb_store_u64(p + 9 + 2 * CDB_REF_LEN + 4, (uint64_t)(have ? now : time), CDB_ORDER_BIG);
-    return cdb_tx_put(db, db->links.store_id, 0, CDB_OP_LINK, p, sizeof p);
+    return cdb_tx_put(db, store_id, 0, CDB_OP_LINK, p, sizeof p);
 }
 
 /* M27 CR5c: an endpoint that resolves to an enclave (domained) store must be passed
@@ -683,6 +786,64 @@ static cdb_status ref_enclave_guard(cdb_db *db, cdb_ref r)
     if (r.flags & CDB_REF_OPAQUE)
         return CDB_OK;
     return cdb_db_store_domain(db, r.store) != 0 ? CDB_E_SECURITY : CDB_OK;
+}
+
+/* M27 CR5 option B: the enclave domain a raw endpoint resolves to -- 0 for a public
+ * store, an unknown store, OR an opaque ref (opaque ends are pseudonymous and always
+ * belong in the public $links, never routed to a sealed store). */
+static uint64_t ref_domain(cdb_db *db, cdb_ref r)
+{
+    if (r.flags & CDB_REF_OPAQUE)
+        return 0;
+    return cdb_db_store_domain(db, r.store);
+}
+
+/* M27 CR5 option B: decide which link store an edge (source,target) lives in and
+ * return it plus its store_id. When BOTH endpoints are raw refs into the SAME
+ * enclave (and it is open), the edge goes to that enclave's sealed private store --
+ * existence, type and topology encrypted at rest, real ids safe inside the sealed
+ * index. Otherwise it goes to the public $links, where a raw enclave endpoint is
+ * refused (must be opaque, ADR-0032) so no real enclave id is ever written there.
+ * `create` makes the chosen store if missing; without it, a missing store is
+ * CDB_E_NOT_FOUND (the edge cannot exist). The enclave being closed is CDB_E_SECURITY
+ * (no key to seal/read a private edge). */
+static cdb_status route_link(cdb_db *db, cdb_ref source, cdb_ref target, int create,
+                             struct cdb_link_store **ls, uint64_t *store_id)
+{
+    uint64_t ds = ref_domain(db, source), dt = ref_domain(db, target);
+    cdb_status s;
+    if (ds != 0 && ds == dt) {
+        if ((s = enclave_link_store(db, ds, create, ls)) != CDB_OK)
+            return s;
+        *store_id = (*ls)->store_id;
+        return CDB_OK;
+    }
+    if ((s = ref_enclave_guard(db, source)) != CDB_OK
+        || (s = ref_enclave_guard(db, target)) != CDB_OK)
+        return s;
+    if ((s = open_store(db, create)) != CDB_OK)
+        return s;
+    *ls = &db->links;
+    *store_id = db->links.store_id;
+    return CDB_OK;
+}
+
+/* M27 CR5 option B: the link store that holds edges keyed by ONE ref -- the store
+ * a list/traverse over that entry reads. An enclave (raw) entity's edges are in that
+ * enclave's sealed private store; a public or opaque ref's are in $links (edges
+ * keyed by the opaque token). CDB_E_SECURITY if the enclave is closed (fail closed,
+ * per the closed-traversal rule); CDB_E_NOT_FOUND / UNSUPPORTED when no such store
+ * exists (the caller reads it as "no edges"). */
+static cdb_status route_entry(cdb_db *db, cdb_ref entry, int create, struct cdb_link_store **ls)
+{
+    uint64_t dom = ref_domain(db, entry);
+    cdb_status s;
+    if (dom != 0)
+        return enclave_link_store(db, dom, create, ls);
+    if ((s = open_store(db, create)) != CDB_OK)
+        return s;
+    *ls = &db->links;
+    return CDB_OK;
 }
 
 static cdb_status link_add_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref target,
@@ -702,15 +863,19 @@ static cdb_status link_add_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref
                               float weight, int64_t time)
 {
     cdb_link_type_info ti;
+    struct cdb_link_store *ls;
+    uint64_t store_id;
     int live, state, any;
     cdb_status s;
     if ((s = tx_ready(db, type, &ti)) != CDB_OK)
         return s;
     if (weight != weight)
         return CDB_E_INVALID_ARG; /* NaN */
-    if ((s = ref_enclave_guard(db, source)) != CDB_OK
-        || (s = ref_enclave_guard(db, target)) != CDB_OK)
-        return s; /* CR5c: an enclave endpoint must be opaque */
+    /* CR5 option B: route the edge. Both raw endpoints in one open enclave -> that
+     * enclave's sealed private store (raw refs, topology hidden); otherwise public
+     * $links, and the opaque-ref guard runs there (an enclave end must be opaque). */
+    if ((s = route_link(db, source, target, 1, &ls, &store_id)) != CDB_OK)
+        return s;
     if ((s = ref_live(db, source, &live)) != CDB_OK)
         return s;
     if (!live)
@@ -719,30 +884,30 @@ static cdb_status link_add_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref
         return s;
     if (!live)
         return CDB_E_NOT_FOUND;
-    if ((s = tx_state(db, type, source, target, &state)) != CDB_OK)
+    if ((s = tx_state(db, ls, store_id, type, source, target, &state)) != CDB_OK)
         return s;
     if (state == LIVE || state == TOMB)
         return CDB_E_EXISTS; /* linked, or tombstoned with an end gone; a removed link is revived */
     /* Enforced cardinality: 1:N and 1:1 allow the target only one live
      * source; 1:1 also allows the source only one live target. */
     if (ti.enforced && ti.cardinality != CDB_CARD_N_M) {
-        if ((s = any_live(db, CDB_LINK_IN, target, type, 0, &any)) != CDB_OK)
+        if ((s = any_live(db, ls, store_id, CDB_LINK_IN, target, type, 0, &any)) != CDB_OK)
             return s;
         if (any)
             return CDB_E_STATE; /* the target has its one source */
         if (ti.cardinality == CDB_CARD_1_1) {
-            if ((s = any_live(db, CDB_LINK_OUT, source, type, 0, &any)) != CDB_OK)
+            if ((s = any_live(db, ls, store_id, CDB_LINK_OUT, source, type, 0, &any)) != CDB_OK)
                 return s;
             if (any)
                 return CDB_E_STATE; /* the source has its one target */
         }
     }
-    if ((s = put_link(db, MODE_CREATE, type, source, target, weight, time)) != CDB_OK)
+    if ((s = put_link(db, store_id, MODE_CREATE, type, source, target, weight, time)) != CDB_OK)
         return s;
     {
         uint8_t lk[STAGE_LINK_LEN];
         stage_link_key(lk, type, source, target);
-        return cdb_stage_idx_put(db, db->links.store_id, 0, lk, sizeof lk, type, 1);
+        return cdb_stage_idx_put(db, store_id, 0, lk, sizeof lk, type, 1);
     }
 }
 
@@ -763,25 +928,28 @@ static cdb_status link_reinforce_in(cdb_db *db, uint64_t type, cdb_ref source, c
                                     float weight, int64_t time)
 {
     cdb_link_type_info ti;
+    struct cdb_link_store *ls;
+    uint64_t store_id;
     int state;
     cdb_status s;
     if ((s = tx_ready(db, type, &ti)) != CDB_OK)
         return s;
     if (weight != weight)
         return CDB_E_INVALID_ARG;
-    if ((s = ref_enclave_guard(db, source)) != CDB_OK
-        || (s = ref_enclave_guard(db, target)) != CDB_OK)
-        return s; /* CR5c: an enclave endpoint must be opaque */
-    if ((s = tx_state(db, type, source, target, &state)) != CDB_OK)
+    /* create=0: reinforce needs an existing edge, so never make a store for it.
+     * A missing private store (or a closed enclave) means no such edge. */
+    if ((s = route_link(db, source, target, 0, &ls, &store_id)) != CDB_OK)
+        return s;
+    if ((s = tx_state(db, ls, store_id, type, source, target, &state)) != CDB_OK)
         return s;
     if (state != LIVE)
         return CDB_E_NOT_FOUND;
-    if ((s = put_link(db, MODE_REINFORCE, type, source, target, weight, time)) != CDB_OK)
+    if ((s = put_link(db, store_id, MODE_REINFORCE, type, source, target, weight, time)) != CDB_OK)
         return s;
     {
         uint8_t lk[STAGE_LINK_LEN];
         stage_link_key(lk, type, source, target);
-        return cdb_stage_idx_put(db, db->links.store_id, 0, lk, sizeof lk, type, 1);
+        return cdb_stage_idx_put(db, store_id, 0, lk, sizeof lk, type, 1);
     }
 }
 
@@ -799,27 +967,29 @@ cdb_status cdb_link_remove(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref ta
 static cdb_status link_remove_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref target)
 {
     cdb_link_type_info ti;
+    struct cdb_link_store *ls;
+    uint64_t store_id;
     uint8_t p[UNLINK_PAYLOAD];
     int state;
     cdb_status s;
     if ((s = tx_ready(db, type, &ti)) != CDB_OK)
         return s;
-    if ((s = ref_enclave_guard(db, source)) != CDB_OK
-        || (s = ref_enclave_guard(db, target)) != CDB_OK)
-        return s; /* CR5c: an enclave endpoint must be opaque */
-    if ((s = tx_state(db, type, source, target, &state)) != CDB_OK)
+    /* create=0: removing an edge that was never stored is a no-op NOT_FOUND. */
+    if ((s = route_link(db, source, target, 0, &ls, &store_id)) != CDB_OK)
+        return s;
+    if ((s = tx_state(db, ls, store_id, type, source, target, &state)) != CDB_OK)
         return s;
     if (state != LIVE)
         return CDB_E_NOT_FOUND;
     cdb_store_u64(p, type, CDB_ORDER_BIG);
     put_ref(p + 8, source);
     put_ref(p + 8 + CDB_REF_LEN, target);
-    if ((s = cdb_tx_put(db, db->links.store_id, 0, CDB_OP_UNLINK, p, sizeof p)) != CDB_OK)
+    if ((s = cdb_tx_put(db, store_id, 0, CDB_OP_UNLINK, p, sizeof p)) != CDB_OK)
         return s;
     {
         uint8_t lk[STAGE_LINK_LEN];
         stage_link_key(lk, type, source, target);
-        return cdb_stage_idx_put(db, db->links.store_id, 0, lk, sizeof lk, type, 0);
+        return cdb_stage_idx_put(db, store_id, 0, lk, sizeof lk, type, 0);
     }
 }
 
@@ -827,20 +997,61 @@ static cdb_status link_remove_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_
  * link from being deleted while something points at it. */
 cdb_status cdb_link_check_delete(cdb_db *db, uint64_t store, uint64_t entry)
 {
+    struct cdb_link_store *ls;
+    uint64_t store_id, dom = cdb_db_store_domain(db, store);
     cdb_ref e;
     int any;
-    cdb_status s = open_store(db, 0);
-    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
-        return CDB_OK; /* no links at all */
-    if (s != CDB_OK)
-        return s;
+    cdb_status s;
+    /* CR5 option B: an enclave entity's intra-enclave incoming links live in that
+     * enclave's sealed private store, keyed by the real (store, entry); a public
+     * entity's are in $links. (A cross-domain refuse edge is stored in $links under
+     * an opaque token, which this raw check cannot match -- the app owns opaque
+     * unlinkability, ADR-0032.) The enclave must be open to verify the constraint;
+     * if it is closed, fail closed rather than silently allow the delete. */
+    if (dom != 0) {
+        s = enclave_link_store(db, dom, 0, &ls);
+        if (s == CDB_E_NOT_FOUND)
+            return CDB_OK; /* no private link store: nothing points in */
+        if (s != CDB_OK)
+            return s; /* CDB_E_SECURITY: enclave closed -> cannot verify, refuse */
+        store_id = ls->store_id;
+    } else {
+        s = open_store(db, 0);
+        if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
+            return CDB_OK; /* no links at all */
+        if (s != CDB_OK)
+            return s;
+        ls = &db->links;
+        store_id = db->links.store_id;
+    }
     e = cdb_ref_entry(store, entry);
-    if ((s = any_live(db, CDB_LINK_IN, e, 0, 1, &any)) != CDB_OK)
+    if ((s = any_live(db, ls, store_id, CDB_LINK_IN, e, 0, 1, &any)) != CDB_OK)
         return s;
     return any ? CDB_E_STATE : CDB_OK;
 }
 
 /* -------------------------------------------------------- apply */
+
+/* The link store a folded record belongs to, by its store_id: the public $links or
+ * an open enclave's sealed private store (M27 CR5 option B). CDB_E_NOT_FOUND when no
+ * open store matches (the caller skips it, honouring the never-fail rule) -- which
+ * is also how a private record stays deferred until its enclave is open (its store
+ * is unrecognised, so it is never folded, by a session without the key). */
+static cdb_status apply_store(cdb_db *db, uint64_t store_id, struct cdb_link_store **ls)
+{
+    unsigned i;
+    cdb_status s = open_store(db, 0);
+    if (s == CDB_OK && store_id == db->links.store_id) {
+        *ls = &db->links;
+        return CDB_OK;
+    }
+    if (s != CDB_OK && s != CDB_E_NOT_FOUND)
+        return s;
+    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++)
+        if (db->enclaves[i].in_use && db->enclaves[i].link_store_id == store_id)
+            return enclave_link_store(db, db->enclaves[i].enclave_id, 0, ls);
+    return CDB_E_NOT_FOUND;
+}
 
 /* Never fails for logical reasons: it runs again during recovery.
  * Any record that no longer makes sense (an unreadable payload, a create
@@ -848,11 +1059,11 @@ cdb_status cdb_link_check_delete(cdb_db *db, uint64_t store, uint64_t entry)
  * that is not live) is skipped. */
 cdb_status cdb_link_apply(cdb_db *db, const cdb_delta *d)
 {
-    struct cdb_link_store *ls = &db->links;
+    struct cdb_link_store *ls;
     cdb_link l;
     txrec r;
     int found;
-    cdb_status s = open_store(db, 0);
+    cdb_status s = apply_store(db, d->store_id, &ls);
     if (s == CDB_E_NOT_FOUND)
         return CDB_OK;
     if (s != CDB_OK)
@@ -894,16 +1105,12 @@ cdb_status cdb_link_apply(cdb_db *db, const cdb_delta *d)
 /* Applies "this end is gone" to every link with an end matching prefix:
  * tombstone (with the gone flag), or erase for a cascade type unless
  * at_drop. Both indexes are walked: one for each end. */
-static cdb_status ends_gone(cdb_db *db, const uint8_t *prefix, size_t plen, int at_drop)
+static cdb_status ends_gone(cdb_db *db, struct cdb_link_store *ls, const uint8_t *prefix,
+                            size_t plen, int at_drop)
 {
-    struct cdb_link_store *ls = &db->links;
     cdb_link_type_info ti;
     int reverse;
-    cdb_status s = open_store(db, 0);
-    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
-        return CDB_OK;
-    if (s != CDB_OK)
-        return s;
+    cdb_status s;
     memset(&ti, 0, sizeof ti);
     /* Pass 0 walks the forward index (the gone entry is the source);
      * pass 1 the reverse index (the gone entry is the target). */
@@ -945,19 +1152,36 @@ static cdb_status ends_gone(cdb_db *db, const uint8_t *prefix, size_t plen, int 
  * This matches standard entry links as well as point links under that series. */
 cdb_status cdb_link_on_delete(cdb_db *db, uint64_t store, uint64_t entry)
 {
+    struct cdb_link_store *ls;
     uint8_t prefix[16];
+    /* CR5 option B: the entity's intra-enclave edges live in its enclave's sealed
+     * private store (raw-keyed); a public entity's in $links. (Cross-domain edges
+     * to an enclave entity are keyed in $links by an OPAQUE token this raw prefix
+     * cannot match, so they are not cascaded here -- opaque unlinkability is the
+     * app's responsibility, ADR-0032.) No store yet -> nothing to cascade. */
+    cdb_status s = route_entry(db, cdb_ref_entry(store, 0), 0, &ls);
+    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
+        return CDB_OK;
+    if (s != CDB_OK)
+        return s;
     cdb_store_u64(prefix, store, CDB_ORDER_BIG);
     cdb_store_u64(prefix + 8, entry, CDB_ORDER_BIG);
-    return ends_gone(db, prefix, sizeof prefix, 0);
+    return ends_gone(db, ls, prefix, sizeof prefix, 0);
 }
 
 /* A whole store is gone: prefix = its 8-byte ID, matching every entry.
  * Links are always tombstoned here, never cascaded. */
 cdb_status cdb_link_on_drop(cdb_db *db, uint64_t store)
 {
+    struct cdb_link_store *ls;
     uint8_t prefix[8];
+    cdb_status s = route_entry(db, cdb_ref_entry(store, 0), 0, &ls);
+    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
+        return CDB_OK;
+    if (s != CDB_OK)
+        return s;
     cdb_store_u64(prefix, store, CDB_ORDER_BIG);
-    return ends_gone(db, prefix, sizeof prefix, 1);
+    return ends_gone(db, ls, prefix, sizeof prefix, 1);
 }
 
 /* -------------------------------------------------------- reading */
@@ -978,9 +1202,16 @@ cdb_status cdb_link_get(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref targe
 static cdb_status link_get_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref target,
                               cdb_link *out, int *found)
 {
-    cdb_status s = open_store(db, 0);
+    struct cdb_link_store *ls;
+    uint64_t store_id;
+    cdb_status s;
     *found = 0;
-    if (s == CDB_E_NOT_FOUND)
+    /* CR5 option B: a specific edge lives in exactly one store, chosen by its pair
+     * (both raw endpoints in one enclave -> that enclave's sealed store; else the
+     * public $links). A missing store means no such edge; a closed enclave fails
+     * closed (CDB_E_SECURITY) rather than reporting the sealed edge as absent. */
+    s = route_link(db, source, target, 0, &ls, &store_id);
+    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
         return CDB_OK;
     if (s != CDB_OK)
         return s;
@@ -990,7 +1221,7 @@ static cdb_status link_get_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref
      * documented way to inspect a link's state. The silent-dead-end defect
      * lived in link_list (a plain neighbour list a consumer treats as live);
      * that path now filters to live only (link_list_in). */
-    return row_get(&db->links, type, source, target, out, found);
+    return row_get(ls, type, source, target, out, found);
 }
 
 static cdb_status link_list_in(cdb_db *db, cdb_ref entry, int direction, uint64_t type,
@@ -1020,27 +1251,19 @@ cdb_status cdb_link_scan(cdb_db *db, const cdb_link *after, cdb_link *out, size_
     return r;
 }
 
-/* Whole forward index, empty prefix: the same walk as link_list_in but
- * unscoped by a source entry, so it visits every link. The live filter is the
- * shared state_of()==LIVE (not reimplemented), so a tombstoned/removed-end
- * link is skipped while paging still advances past its key. */
-static cdb_status link_scan_in(cdb_db *db, const cdb_link *after, cdb_link *out, size_t max,
-                               size_t *n)
+/* One store's whole forward index, empty prefix: appends its live links to out
+ * (shared state_of()==LIVE filter), resuming just after `after` when it names a
+ * link in THIS store, until out is full (*n==max) or the store is exhausted. */
+static cdb_status scan_store(cdb_db *db, struct cdb_link_store *ls, const cdb_link *after,
+                            cdb_link *out, size_t max, size_t *n)
 {
-    struct cdb_link_store *ls = &db->links;
     uint8_t prefix[1] = {0}, pos[KEY_LEN];
-    cdb_status s = open_store(db, 0);
-    *n = 0;
-    if (s == CDB_E_NOT_FOUND)
-        return CDB_OK; /* no link store yet: no links */
-    if (s != CDB_OK)
-        return s;
+    cdb_status s;
     memset(pos, 0, sizeof pos);
-    /* Resume just after the key of the last link returned. */
     if (after) {
         k_fwd(pos, after->type, after->source, after->target);
         if (!key_succ(pos))
-            return CDB_OK;
+            return CDB_OK; /* the cursor is the store's last key: nothing after it */
     }
     while (*n < max) {
         int done, found;
@@ -1059,21 +1282,87 @@ static cdb_status link_scan_in(cdb_db *db, const cdb_link *after, cdb_link *out,
     return CDB_OK;
 }
 
+/* Every link, across the public $links AND every open enclave's sealed private
+ * store (M27 CR5 option B). Stores are visited in a stable order -- public (domain
+ * 0) first, then enclaves by ascending id -- and the cursor's own store is found
+ * from `after->source`'s domain, so paging resumes in the right store and continues
+ * through later ones. A closed enclave's sealed edges cannot be read, so a global
+ * scan simply does not enumerate them (it enumerates what the session can decrypt);
+ * the fail-closed rule is for a TARGETED traverse of a closed enclave's entity. */
+static cdb_status link_scan_in(cdb_db *db, const cdb_link *after, cdb_link *out, size_t max,
+                               size_t *n)
+{
+    uint64_t resume_dom = after ? ref_domain(db, after->source) : 0;
+    uint64_t last_done = 0;
+    int have_last = 0;
+    cdb_status s;
+    *n = 0;
+    /* Public store, only while the cursor has not moved past it (resume_dom 0). */
+    if (resume_dom == 0) {
+        s = open_store(db, 0);
+        if (s == CDB_OK) {
+            if ((s = scan_store(db, &db->links, after, out, max, n)) != CDB_OK)
+                return s;
+        } else if (s != CDB_E_NOT_FOUND && s != CDB_E_UNSUPPORTED) {
+            return s;
+        }
+    }
+    /* Private stores, enclave id ascending (selection over the <=16 open slots),
+     * skipping ids before the cursor's store; the cursor's own store resumes after
+     * `after`, later stores start from the beginning. */
+    while (*n < max) {
+        struct cdb_link_store *pls;
+        uint64_t best = 0;
+        int besti = -1;
+        unsigned i;
+        for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
+            uint64_t eid = db->enclaves[i].enclave_id;
+            if (!db->enclaves[i].in_use || db->enclaves[i].link_store_id == 0)
+                continue;
+            if (eid < resume_dom)
+                continue; /* fully returned on an earlier page */
+            if (have_last && eid <= last_done)
+                continue;
+            if (besti < 0 || eid < best) {
+                best = eid;
+                besti = (int)i;
+            }
+        }
+        if (besti < 0)
+            break; /* no more private stores */
+        s = enclave_link_store(db, best, 0, &pls);
+        if (s == CDB_OK) {
+            const cdb_link *a = (best == resume_dom) ? after : NULL;
+            if ((s = scan_store(db, pls, a, out, max, n)) != CDB_OK)
+                return s;
+        } else if (s != CDB_E_NOT_FOUND) {
+            return s; /* an open enclave with an id but no readable store: fail closed */
+        }
+        last_done = best;
+        have_last = 1;
+    }
+    return CDB_OK;
+}
+
 static cdb_status link_list_in(cdb_db *db, cdb_ref entry, int direction, uint64_t type,
                                const cdb_link *after, cdb_link *out, size_t max, size_t *n)
 {
-    struct cdb_link_store *ls = &db->links;
+    struct cdb_link_store *ls;
     int reverse = direction == CDB_LINK_IN;
     uint8_t prefix[CDB_REF_LEN + 8u], pos[KEY_LEN];
     size_t plen = type ? CDB_REF_LEN + 8u : CDB_REF_LEN;
-    cdb_status s = open_store(db, 0);
+    cdb_status s;
     *n = 0;
-    if (s == CDB_E_NOT_FOUND)
+    if (direction != CDB_LINK_OUT && direction != CDB_LINK_IN)
+        return CDB_E_INVALID_ARG;
+    /* CR5 option B: list the store that holds this entry's edges -- an enclave
+     * entity's sealed private store, or $links. No store yet means no edges; a
+     * closed enclave fails closed rather than reporting an empty neighbour list. */
+    s = route_entry(db, entry, 0, &ls);
+    if (s == CDB_E_NOT_FOUND || s == CDB_E_UNSUPPORTED)
         return CDB_OK;
     if (s != CDB_OK)
         return s;
-    if (direction != CDB_LINK_OUT && direction != CDB_LINK_IN)
-        return CDB_E_INVALID_ARG;
     put_ref(prefix, entry);
     cdb_store_u64(prefix + CDB_REF_LEN, type, CDB_ORDER_BIG);
     memset(pos, 0, sizeof pos);

@@ -5217,6 +5217,11 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
     db->enclaves[idx].enclave_id = enclave_id;
     db->enclaves[idx].key_version = rec.cur_version;
     db->enclaves[idx].kver_count = 0;
+    /* M27 CR5 option B: cache the private link store id from the record, and start
+     * its in-memory handles fresh -- the sealed per-enclave link store opens lazily
+     * on first use, and a reused slot must not keep a prior enclave's open indexes. */
+    db->enclaves[idx].link_store_id = rec.link_store_id;
+    memset(&db->enclaves[idx].priv_links, 0, sizeof db->enclaves[idx].priv_links);
     /* G2: cache the rotation policy from the record for the write-time check. */
     db->enclaves[idx].rotate_last = rec.rotate_last;
     db->enclaves[idx].rotate_interval = rec.rotate_interval;
