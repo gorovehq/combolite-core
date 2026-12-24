@@ -33,11 +33,14 @@ uint64_t cdb_overflow_pages(const cdb_pager *p, size_t len);
 cdb_status cdb_overflow_write(cdb_pager *p, uint64_t store, const void *data, size_t len,
                               uint8_t *scratch, uint64_t *first);
 
-/* Extended writer: if db != NULL and the tail fits in a nibblet, the final
- * fragment is stored as a nibblet of kind 4 (spec 16.5). */
+/* Extended writer: if db != NULL, okey != NULL and the tail fits in a nibblet,
+ * the final fragment is stored as a nibblet of kind 4 (spec 16.5). domain is the
+ * store's enclave domain (0 = public): when non-zero (CR5f, spec 12.8) every
+ * spilled page is domain-stamped so the pager seals it at rest, and the tail is
+ * never packed into the shared domain-0 nibblet -- it spills to a stamped page. */
 cdb_status cdb_overflow_write_db(struct cdb_db *db, cdb_pager *p, uint64_t store, const void *data,
                                  size_t len, uint8_t *scratch, const uint8_t *okey, size_t oklen,
-                                 uint64_t *first);
+                                 uint64_t domain, uint64_t *first);
 
 /* Reads the chain at first, which must hold exactly len bytes owned by
  * store, into out. page is a page_size buffer. out must have room for len

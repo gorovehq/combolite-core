@@ -62,8 +62,8 @@ static uint32_t overflow_extent_pages(const cdb_pager *p, size_t len)
  * spans multiple pages and a bounded contiguous run is available. Returns CDB_OK
  * with *first set on success; CDB_E_UNSUPPORTED to signal "not applicable, use
  * the chain" (fail-open); any other error is a real failure. */
-static cdb_status overflow_try_extent(cdb_pager *p, uint64_t store, const void *data, size_t len,
-                                      size_t room, uint64_t *first)
+static cdb_status overflow_try_extent(cdb_db *db, cdb_pager *p, uint64_t store, const void *data,
+                                      size_t len, size_t room, uint64_t domain, uint64_t *first)
 {
     uint32_t npages;
     uint64_t base = 0;
@@ -84,6 +84,15 @@ static cdb_status overflow_try_extent(cdb_pager *p, uint64_t store, const void *
     et.type = CDB_PAGE_TYPE_OVERFLOW;
     et.flags = (uint8_t)(CDB_PAGE_FLAG_OVERFLOW | CDB_PAGE_FLAG_EXTENT);
     et.store_id = store;
+    /* CR5f (spec 12.8): an enclave store's overflow spill is confidential at rest.
+     * Stamp the extent's domain so the pager seals it; self-guards on domain 0. */
+    if (domain != 0) {
+        cdb_status ds = cdb_db_domain_stamp(db, domain, &et);
+        if (ds != CDB_OK) {
+            (void)cdb_pager_free_extent(p, base);
+            return ds;
+        }
+    }
     s = cdb_pager_write_extent(p, base, npages, &et, data, len);
     if (s != CDB_OK) {
         /* Fail-open (FR7): release the extent and let the single-page chain
@@ -97,7 +106,7 @@ static cdb_status overflow_try_extent(cdb_pager *p, uint64_t store, const void *
 
 cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const void *data,
                                  size_t len, uint8_t *scratch, const uint8_t *okey, size_t oklen,
-                                 uint64_t *first)
+                                 uint64_t domain, uint64_t *first)
 {
     const uint8_t *src = (const uint8_t *)data;
     size_t room;
@@ -117,8 +126,13 @@ cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const
     /* #42 FR4.7 DEFER: shared-tail nibblet packing of an overflow chain's tail
      * is done only on 64-bit-address files (addr_width == 8); 32-bit-address
      * files always spill the tail to its own page. Documented, not changed
-     * (docs/BACKLOG.md). */
-    if (db != NULL && p->addr_width == 8 && tail > 0 && cdb_nib_fits(db, tail))
+     * (docs/BACKLOG.md).
+     * CR5f (spec 12.8): the nibblet store is a single shared, domain-0 (plaintext)
+     * structure, so an enclave store (domain != 0) MUST NOT pack its tail there --
+     * that would leak the tail at rest; it spills to a domain-stamped page below.
+     * A public index reaches this with db == NULL (pager-only path), so it never
+     * nibblets either; only db-backed public stores keep the tail fast path. */
+    if (db != NULL && domain == 0 && p->addr_width == 8 && tail > 0 && cdb_nib_fits(db, tail))
         tail_is_nibblet = 1;
 
     /* If the entire value fits in a tail nibblet */
@@ -129,7 +143,7 @@ cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const
      * one contiguous sealed span. CDB_E_UNSUPPORTED means "not applicable" and
      * falls through to the single-page chain below (fail-open, FR7). */
     {
-        cdb_status es = overflow_try_extent(p, store, data, len, room, first);
+        cdb_status es = overflow_try_extent(db, p, store, data, len, room, domain, first);
         if (es == CDB_OK)
             return CDB_OK;
         if (es != CDB_E_UNSUPPORTED)
@@ -140,6 +154,14 @@ cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const
     t.type = CDB_PAGE_TYPE_OVERFLOW;
     t.flags = CDB_PAGE_FLAG_OVERFLOW;
     t.store_id = store;
+    /* CR5f: seal every page of an enclave chain at rest (self-guards on domain 0).
+     * The header is reused across the chain's pages, so one stamp covers them all;
+     * the pager encrypts each write whose header carries a non-zero domain. */
+    if (domain != 0) {
+        cdb_status ds = cdb_db_domain_stamp(db, domain, &t);
+        if (ds != CDB_OK)
+            return ds;
+    }
     if ((s = cdb_pager_alloc(p, &lid)) != CDB_OK)
         return s;
     *first = lid;
@@ -179,7 +201,7 @@ cdb_status cdb_overflow_write_db(cdb_db *db, cdb_pager *p, uint64_t store, const
 cdb_status cdb_overflow_write(cdb_pager *p, uint64_t store, const void *data, size_t len,
                               uint8_t *scratch, uint64_t *first)
 {
-    return cdb_overflow_write_db(NULL, p, store, data, len, scratch, NULL, 0, first);
+    return cdb_overflow_write_db(NULL, p, store, data, len, scratch, NULL, 0, 0, first);
 }
 
 /* Reads one page of a chain and checks it is what the chain needs next.

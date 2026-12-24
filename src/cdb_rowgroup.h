@@ -93,6 +93,7 @@ typedef struct cdb_rg_source {
 typedef struct cdb_rg {
     cdb_db *db;
     uint64_t store;
+    uint64_t domain_id; /* CR5f (spec 12.8): 0 public, else the enclave domain to seal chunks */
     cdb_index *groups;
     uint32_t rows;
     size_t cap;

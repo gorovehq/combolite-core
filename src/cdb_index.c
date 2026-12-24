@@ -796,7 +796,13 @@ cdb_status cdb_index_put(cdb_index *ix, const uint8_t *key, size_t klen, const v
     if (vlen > ix->max_value) {
         /* The value goes to a chain of its own; the leaf keeps the first page. */
         uint64_t first;
-        if ((s = cdb_overflow_write(ix->pager, ix->store_id, val, vlen, w_image(ix), &first))
+        /* CR5f (spec 12.8): seal an enclave index's overflowed values at rest.
+         * A public index has db == NULL and domain 0, so this is the unchanged
+         * pager-only write; an enclave index (bound via cdb_index_set_domain)
+         * carries both and stamps every spilled page. okey stays NULL -- the
+         * index never tail-nibblets -- so no behaviour change for public. */
+        if ((s = cdb_overflow_write_db((cdb_db *)ix->db, ix->pager, ix->store_id, val, vlen,
+                                       w_image(ix), NULL, 0, ix->domain_id, &first))
             != CDB_OK)
             return s;
         cdb_store_u64(chain, first, CDB_ORDER_BIG);

@@ -68,6 +68,9 @@ cdb_status cdb_rg_init(cdb_rg *g, cdb_db *db, uint64_t store, cdb_index *groups,
     memset(g, 0, sizeof *g);
     g->db = db;
     g->store = store;
+    /* CR5f (spec 12.8): the groups index is domain-bound at table open (CR5b), so
+     * it carries the store's enclave domain -- inherit it to seal column chunks. */
+    g->domain_id = groups->domain_id;
     g->groups = groups;
     g->rows = rows;
     g->cap = cap;
@@ -347,7 +350,12 @@ static cdb_status put_chunk(cdb_rg *g, uint64_t last, cdb_rg_ref *r, size_t clen
     if (clen > UINT32_MAX)
         return CDB_E_OVERFLOW;
     r->stored = (uint32_t)clen;
-    if (cdb_nib_fits(g->db, clen)) {
+    /* CR5f (spec 12.8): the nibblet store is a single shared, domain-0 (plaintext)
+     * structure, so an enclave table (g->domain_id != 0) MUST NOT pack a small
+     * column chunk there -- it would leak the column at rest. An enclave chunk
+     * always spills to a domain-stamped overflow page below; public tables keep
+     * the nibblet fast path. Mirrors the document and time-series layers. */
+    if (cdb_nib_fits(g->db, clen) && g->domain_id == 0) {
         okey_of(ok, last, r->field_id);
         return cdb_nib_put(g->db, g->store, CDB_NIB_KIND_COLCHUNK, ok, sizeof ok, g->chunk, clen,
                            &r->addr);
@@ -357,7 +365,7 @@ static cdb_status put_chunk(cdb_rg *g, uint64_t last, cdb_rg_ref *r, size_t clen
         tokey[0] = CDB_OVERFLOW_OWNER_COL_CHUNK;
         okey_of(tokey + 1, last, r->field_id);
         return cdb_overflow_write_db(g->db, &g->db->pager, g->store, g->chunk, clen, g->page, tokey,
-                                     sizeof tokey, &r->addr);
+                                     sizeof tokey, g->domain_id, &r->addr);
     }
 }
 
@@ -412,8 +420,12 @@ static cdb_status load_chunk(cdb_rg *g, const cdb_rg_ref *r, uint32_t rows, unsi
     cdb_status s;
     if (r->stored > g->chunk_cap || r->stored < 2u + bm)
         return CDB_E_CORRUPT;
-    /* A chunk is a nibblet exactly when it fits one (spec 16.1). */
-    if (cdb_nib_is(r->addr) != cdb_nib_fits(g->db, r->stored))
+    /* A public chunk is a nibblet exactly when it fits one (spec 16.1). CR5f
+     * (spec 12.8): an enclave store's canonical form never nibblets a chunk --
+     * even a small one spills to a sealed page -- so a nibblet addr on an
+     * enclave chunk is non-canonical (and would be a plaintext leak). */
+    if (g->domain_id == 0 ? (cdb_nib_is(r->addr) != cdb_nib_fits(g->db, r->stored))
+                          : cdb_nib_is(r->addr))
         return CDB_E_NOT_CANONICAL;
     if (cdb_nib_is(r->addr)) {
         if ((s = cdb_nib_get(g->db, r->addr, g->chunk, g->chunk_cap, &len)) != CDB_OK)

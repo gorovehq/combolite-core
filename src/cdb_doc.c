@@ -714,8 +714,11 @@ static cdb_status write_revision(cdb_db *db, struct cdb_doc_pool *pool, const en
         cdb_store_u64(okey + 1, e->entry, CDB_ORDER_BIG);
         cdb_store_u64(okey + 9, e->rev, CDB_ORDER_BIG);
         inline_len = wcap - head - 8u - db->pager.addr_width;
+        /* CR5f (spec 12.8): pass the pool's enclave domain so an overflowed
+         * enclave revision body is sealed at rest (0 = public, unchanged). */
         if ((s = cdb_overflow_write_db(db, &db->pager, pool->slot.store_id, body + inline_len,
-                                       body_len - inline_len, pl, okey, sizeof okey, &first))
+                                       body_len - inline_len, pl, okey, sizeof okey,
+                                       pool->domain_id, &first))
             != CDB_OK)
             return s;
     }

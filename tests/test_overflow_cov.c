@@ -234,7 +234,7 @@ static void test_overflow_arg_guards(void)
 
     /* write: NULL pager, zero length, NULL data. */
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_overflow_write_db(NULL, NULL, 5, data, 100, scratch, NULL, 0, &first));
+                          cdb_overflow_write_db(NULL, NULL, 5, data, 100, scratch, NULL, 0, 0, &first));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_overflow_write(p, 5, data, 0, scratch, &first));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_overflow_write(p, 5, NULL, 100, scratch, &first));
 
@@ -268,7 +268,7 @@ static void test_overflow_nibblet_tail(void)
     TEST_ASSERT_TRUE(cdb_nib_fits(&db, len));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK,
-        cdb_overflow_write_db(&db, p, 5, data, len, scratch, okey, sizeof okey, &first));
+        cdb_overflow_write_db(&db, p, 5, data, len, scratch, okey, sizeof okey, 0, &first));
     TEST_ASSERT_TRUE(cdb_nib_is(first));
 
     /* Read through the db-aware reader resolves the nibblet. */
@@ -301,7 +301,7 @@ static void test_overflow_nib_moved(void)
     len = room + 40u; /* one full page linking to a tail nibblet */
     TEST_ASSERT_TRUE(cdb_nib_fits(&db, 40u));
     TEST_ASSERT_EQUAL_INT(CDB_OK,
-        cdb_overflow_write_db(&db, p, 5, data, len, scratch, NULL, 0, &first));
+        cdb_overflow_write_db(&db, p, 5, data, len, scratch, NULL, 0, 0, &first));
     TEST_ASSERT_FALSE(cdb_nib_is(first)); /* first is a real page, not a nibblet */
 
     /* Recover the stored tail-nibblet address from the first page's next link. */
