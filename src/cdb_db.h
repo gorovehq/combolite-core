@@ -659,6 +659,16 @@ typedef struct cdb_db {
         uint64_t rotate_interval;
         uint32_t rotate_overdue;
         int in_use;
+        /* M27 CR5 option B (topology-hiding): this enclave's own private link
+         * store. Edges whose BOTH endpoints resolve to this enclave are kept here
+         * in two domain-stamped indexes, so edge existence, type and graph shape
+         * are encrypted at rest -- unlike the public $links, which holds only
+         * cross-domain edges with opaque (pseudonymous) enclave ends (ADR-0032).
+         * link_store_id is cached from the directory record (field 24; 0 = none
+         * created yet); priv_links holds the open indexes, opened lazily on the
+         * first intra-enclave edge and zeroed whenever this slot is (re)activated. */
+        uint64_t link_store_id;
+        struct cdb_link_store priv_links;
     } enclaves[16];
     struct {
         uint64_t principal_id;

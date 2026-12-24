@@ -67,7 +67,8 @@ enum {
     FE_ROTATION = 20,     /* object {1: last rotated, 2: interval, 3: overdue} */
     FE_HELD_LOG = 21,     /* held-log head page (an int) */
     /* 22 is reserved for a store-move cursor (14.6); enclaves do not move. */
-    FE_BLOB_HASH_KEY = 23 /* stable per-enclave blob content-hash key, wrapped (binary) */
+    FE_BLOB_HASH_KEY = 23, /* stable per-enclave blob content-hash key, wrapped (binary) */
+    FE_LINK_STORE = 24     /* private link store id (M27 CR5 option B); omitted when 0 */
 };
 /* Sub-field IDs inside the nested objects of fields 17 and 20. */
 enum { FKV_VERSION = 1, FKV_REF = 2, FKV_WRAPPED = 3 };
@@ -769,6 +770,13 @@ static cdb_status encode_enclave(cdb_catalog *cat, const cdb_enclave_info *in, s
      * the KEK. Version-independent; survives every enclave-key rotation. */
     cdb_value_field(&w, FE_BLOB_HASH_KEY);
     cdb_value_write_binary(&w, in->wrapped_blob_hash_key, CDB_WRAPPED_KEY_SIZE);
+    /* 24 (M27 CR5 option B): the private link store id, omitted when 0 so a
+     * link-less enclave's record is byte-identical to before this field existed
+     * (canonical: absent <=> 0). Fields stay in ascending order (24 after 23). */
+    if (in->link_store_id != 0) {
+        cdb_value_field(&w, FE_LINK_STORE);
+        cdb_value_write_int(&w, (int64_t)in->link_store_id);
+    }
     cdb_value_end_object(&w);
     *len = cdb_value_writer_len(&w);
     return w.error;
@@ -836,6 +844,20 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
         if (!found || bk.type != CDB_TYPE_BINARY || bk.payload_len != CDB_WRAPPED_KEY_SIZE)
             return CDB_E_CORRUPT;
         memcpy(out->wrapped_blob_hash_key, bk.payload, CDB_WRAPPED_KEY_SIZE);
+    }
+
+    /* 24 (M27 CR5 option B): the private link store id. Optional -- absent means
+     * this enclave has no private link store yet (out->link_store_id stays 0 from
+     * the memset). A present value must be a non-negative int. */
+    {
+        cdb_value lv;
+        if ((s = cdb_value_object_get(&obj, o, FE_LINK_STORE, &lv, &found)) != CDB_OK)
+            return s;
+        if (found) {
+            if (lv.type != CDB_TYPE_INT || lv.as.i64 < 0)
+                return CDB_E_CORRUPT;
+            out->link_store_id = (uint64_t)lv.as.i64;
+        }
     }
 
     /* 19: root pages [primary, mirror]. */
@@ -1053,6 +1075,42 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
     info.cur_version = new_version;
     info.rotate_last = now_ns; /* G2 (14.3.4): rotation restamps the overdue timer */
 
+    if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
+        return s;
+    if ((s = write_record(cat, ref, 0, cat->page, len)) != CDB_OK)
+        return s;
+    return finish(cat, cat->pager->catroot.next_object_id);
+}
+
+/* M27 CR5 option B: record this enclave's private link store id (field 24) in its
+ * directory record, in one commit, so a later open finds the sealed link store.
+ * Called once, when the store is lazily created on the first intra-enclave edge.
+ * Every other field is preserved from the decode; setting 0 clears it. */
+cdb_status cdb_catalog_set_enclave_link_store(cdb_catalog *cat, uint64_t id, uint64_t store_id)
+{
+    cdb_enclave_info info;
+    const uint8_t *p;
+    uint8_t ref[REF_SIZE];
+    size_t len, vlen;
+    int found;
+    key k;
+    cdb_status s;
+
+    if ((s = k_object(&k, id)) != CDB_OK)
+        return s;
+    if ((s = get_either(cat, &k, ref, REF_SIZE, &vlen, &found)) != CDB_OK)
+        return s;
+    if (!found)
+        return CDB_E_NOT_FOUND;
+    if (vlen != REF_SIZE)
+        return CDB_E_CORRUPT;
+    if ((s = read_record(cat, ref, &p, &len)) != CDB_OK)
+        return s;
+    if ((s = decode_enclave(cat, p, len, &info)) != CDB_OK)
+        return s;
+    if (info.id != id)
+        return CDB_E_CORRUPT;
+    info.link_store_id = store_id;
     if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
         return s;
     if ((s = write_record(cat, ref, 0, cat->page, len)) != CDB_OK)

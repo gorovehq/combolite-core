@@ -123,6 +123,10 @@ typedef struct cdb_enclave_info {
     uint64_t rotate_interval; /* field 20.2: ns; 0 = the config default (12.4) */
     uint32_t rotate_overdue;  /* field 20.3: 0 default, 1 warn, 2 refuse writes, 3 refuse open */
     uint64_t held_log;        /* field 21: held-log head page (14.4.10); 0 = none */
+    uint64_t link_store_id;   /* field 24: this enclave's private link store (M27 CR5
+                               * option B, topology-hiding); 0 = none created yet.
+                               * Optional/omitted-when-0 so link-less enclaves are
+                               * unchanged; canonical: absent <=> 0. */
 } cdb_enclave_info;
 
 /* A link type (spec 6.7, 6.9, 14.13): a catalog object of its own kind. */
@@ -229,6 +233,11 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
  * current version (CDB_E_INVALID_ARG); CDB_E_NOT_FOUND if the version is already
  * gone; at least one entry always remains. */
 cdb_status cdb_catalog_retire_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t version);
+/* M27 CR5 option B: record (or clear, with 0) an enclave's private link store id
+ * in its directory record (field 24), one commit. Set once when the sealed
+ * per-enclave link store is lazily created on the first intra-enclave edge, so a
+ * later open can find and open it. CDB_E_NOT_FOUND if the id is not an enclave. */
+cdb_status cdb_catalog_set_enclave_link_store(cdb_catalog *cat, uint64_t id, uint64_t store_id);
 /* Mark an enclave dropped (sets CDB_ENCLAVE_DROPPED in its directory record, one
  * commit; record + ID retained, pages not reclaimed). Not-an-enclave or
  * already-dropped -> CDB_E_NOT_FOUND. */
