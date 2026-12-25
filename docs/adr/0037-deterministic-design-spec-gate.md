@@ -42,7 +42,7 @@ Add **`tools/check_adr_structure.sh`** and wire it into `scripts/check.sh`
 3. a Status, a Context, and a Decision(s) section are present.
 
 These are the **format-agnostic common invariants** of the current corpus, so the
-gate is green on today's 33 ADRs and red on a mis-numbered / duplicate / incomplete
+gate is green on today's ADR corpus and red on a mis-numbered / duplicate / incomplete
 one. Number **gaps are allowed** (ADRs get superseded or skipped). The script ships
 a `--self-test` that proves the checks go red on a synthetic bad ADR.
 
