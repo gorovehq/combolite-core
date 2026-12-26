@@ -71,35 +71,52 @@ scan() {
 }
 
 self_test() {
-    local tmp rc=0 out arc
+    local tmp rc=0 out_a out_b arc brc
     tmp=$(mktemp -d)
     mkdir -p "$tmp/spec"
     printf '# 1. Title\n\n### 1.1 Sub\n' >"$tmp/spec/01-x.md"
     printf 'ok Section 1.1 here; bad Section 9.9 here\n' >"$tmp/spec/02-y.md"
+    # check B fixture: a valid "spec 1.1" citation and a dangling "spec 8.8".
+    printf '/* ok spec 1.1 */\n/* bad spec 8.8 */\n' >"$tmp/code.c"
 
     spec_dir="$tmp/spec"
     build_valid
 
     set +e
-    out=$(scan "reference" '[Ss]ections? [0-9]+(\.[0-9]+)*' '[Ss]ections? ' "$tmp/spec"/[0-9][0-9]-*.md)
+    out_a=$(scan "spec reference" '[Ss]ections? [0-9]+(\.[0-9]+)*' '[Ss]ections? ' "$tmp/spec"/[0-9][0-9]-*.md)
     arc=$?
+    out_b=$(scan "code citation" 'spec [0-9]+\.[0-9]+(\.[0-9]+)*' 'spec ' "$tmp/code.c")
+    brc=$?
     set -e
 
     rm -rf "$tmp"
+
+    # Check A red path: dangling Section 9.9 flagged, valid Section 1.1 not.
     if [ "$arc" -eq 0 ]; then
         echo "self-test: a dangling reference (Section 9.9) was NOT flagged"; rc=1
     fi
-    if printf '%s' "$out" | grep -q '"Section 1.1"'; then
-        echo "self-test: a valid reference (Section 1.1) was wrongly flagged"; rc=1
-    fi
-    if ! printf '%s' "$out" | grep -q '9.9'; then
+    if ! printf '%s' "$out_a" | grep -q '9.9'; then
         echo "self-test: the dangling reference was not named in the output"; rc=1
     fi
+    if printf '%s' "$out_a" | grep -q '"Section 1.1"'; then
+        echo "self-test: a valid reference (Section 1.1) was wrongly flagged"; rc=1
+    fi
+    # Check B red path: dangling spec 8.8 flagged, valid spec 1.1 not.
+    if [ "$brc" -eq 0 ]; then
+        echo "self-test: a dangling citation (spec 8.8) was NOT flagged"; rc=1
+    fi
+    if ! printf '%s' "$out_b" | grep -q '8.8'; then
+        echo "self-test: the dangling citation was not named in the output"; rc=1
+    fi
+    if printf '%s' "$out_b" | grep -q '"spec 1.1"'; then
+        echo "self-test: a valid citation (spec 1.1) was wrongly flagged"; rc=1
+    fi
+
     if [ "$rc" -ne 0 ]; then
         echo "SELF-TEST FAIL: the cross-reference check is broken." >&2
         exit 1
     fi
-    echo "self-test OK: a dangling reference goes red; a valid one stays green."
+    echo "self-test OK: a dangling spec reference and a dangling code citation both go red; valid ones stay green."
 }
 
 run_gate() {
