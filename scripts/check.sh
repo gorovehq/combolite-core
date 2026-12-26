@@ -24,4 +24,7 @@ echo "== check.sh: ADR-0017/0018 facade no-engine-logic gate =="
 echo "== check.sh: ADR structural gate (#161 slice 1) =="
 "$script_dir/../tools/check_adr_structure.sh"
 
+echo "== check.sh: spec cross-reference gate (#161 slice 2) =="
+"$script_dir/../tools/check_spec_xref.sh"
+
 echo "== check.sh: all gates passed =="
