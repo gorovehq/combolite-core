@@ -233,6 +233,68 @@ static void test_typed_insert_failclosed(void)
     close_c(c);
 }
 
+/* ---- Regression: a typed table with a COMPOSITE primary key that includes an
+ * INT key column rejected a valid row with -4 CDB_E_MALFORMED when a later,
+ * non-key STRING column held a length-prefixed (>= ~5 byte) value. The defect is
+ * in cdb_table_insert's key/validate path (shared by the typed-insert handler and
+ * the normal row builder), surfaced by the selfdoc ADR spine whose (repo, number)
+ * composite key and `date` column are exactly this shape.
+ *
+ * Before the fix the INSERT returns CDB_E_MALFORMED, so the plain run goes red.
+ * Under CDB_FACADE_EXEC_CHAOS the mutation is skipped, so the read-back finds 0
+ * rows instead of 1 -> the WILL_FAIL chaos variant passes, proving the typed write
+ * is really exercised. ---- */
+static void test_composite_pk_long_string_value(void)
+{
+    cdb_conn *c = open_c();
+    cdb_conn_column cols[6];
+    cdb_conn_table_def def;
+    unsigned pk[2] = {0u, 1u};
+    uint64_t store = 0;
+    cdb_query_error err;
+    const char *ins = "INSERT INTO TABLE \"adr\" (repo, number, title, status, date, doc_entry) "
+                      "VALUES (\"selfdoc\", 1, \"t\", \"proposed\", \"2026-12-27\", 0);";
+    char got[64];
+
+    memset(cols, 0, sizeof cols);
+    cols[0].name = "repo";
+    cols[0].name_len = 4;
+    cols[0].type = CDB_TYPE_STRING;
+    cols[0].not_null = 1;
+    cols[1].name = "number";
+    cols[1].name_len = 6;
+    cols[1].type = CDB_TYPE_INT;
+    cols[1].not_null = 1;
+    cols[2].name = "title";
+    cols[2].name_len = 5;
+    cols[2].type = CDB_TYPE_STRING;
+    cols[3].name = "status";
+    cols[3].name_len = 6;
+    cols[3].type = CDB_TYPE_STRING;
+    cols[4].name = "date";
+    cols[4].name_len = 4;
+    cols[4].type = CDB_TYPE_STRING;
+    cols[5].name = "doc_entry";
+    cols[5].name_len = 9;
+    cols[5].type = CDB_TYPE_INT;
+    memset(&def, 0, sizeof def);
+    def.columns = cols;
+    def.ncolumns = 6;
+    def.primary_key = pk;
+    def.npk = 2;
+    memset(&err, 0, sizeof err);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_create_table(c, "adr", 3, &def, &store));
+    /* Pre-fix: this returns CDB_E_MALFORMED (-4). */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, ins, strlen(ins), NULL, 0, &err),
+                                  err.message);
+    got[0] = '\0';
+    TEST_ASSERT_EQUAL_INT(
+        1, query_rows(c, "SELECT title FROM Scan(\"adr\") WHERE number == 1", got, sizeof got));
+    TEST_ASSERT_EQUAL_STRING("t", got);
+    close_c(c);
+}
+
 /* ---- document model DDL + DML through the facade ---- */
 static void test_exec_document_ddl_dml(void)
 {
@@ -413,6 +475,7 @@ int main(void)
     RUN_TEST(test_create_table_queryable);
     RUN_TEST(test_typed_insert_cols);
     RUN_TEST(test_typed_insert_failclosed);
+    RUN_TEST(test_composite_pk_long_string_value);
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
     RUN_TEST(test_exec_failclosed);
