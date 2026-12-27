@@ -54,6 +54,7 @@
 #define CDB_FACADE_MAX_PARAMS 32u                  /* bound on bound parameters */
 #define CDB_FACADE_MAX_QUERIES 64u                 /* concurrent queries per conn */
 #define CDB_FACADE_QUERY_MAGIC 0x5147ADE1u         /* "QG ADE1": a live cdb_query */
+#define CDB_FACADE_COLENC_SLOT 32u                 /* per-column scratch for a computed scalar */
 
 /* ----------------------------------------------------- F2 authoring bounds
  *
@@ -94,6 +95,11 @@ struct cdb_query {
     cdb_exec_cursor cursor; /* internal; never crosses the public ABI */
     cdb_exec_row row;       /* the one current row; internal, never crosses */
     int has_current;        /* 1 when `row` holds a valid current row */
+    /* Backs the encoded bytes of any computed scalar in the current row (a value
+     * the evaluator produced with no stored encoding, e.g. $entry_id), so
+     * cdb_query_column can present it like a stored scalar. One fixed slot per
+     * field; valid until the next cdb_query_next / cdb_query_close. */
+    uint8_t colenc[CDB_EXEC_MAX_FIELDS * CDB_FACADE_COLENC_SLOT];
 };
 
 /* The opaque connection handle - defined ONLY here (ADR-0017/0018). */
@@ -599,6 +605,72 @@ cdb_status cdb_query_bind(cdb_query *q, uint32_t index, const char *name, size_t
     return CDB_OK;
 }
 
+/* Re-encodes a computed scalar value -- one the evaluator produced with no
+ * stored encoding (start == NULL and payload == NULL), such as $entry_id or an
+ * expression result -- into buf, so cdb_query_column presents it like a stored
+ * scalar. Non-scalar values always carry a stored encoding and never reach here;
+ * an unhandled type fails closed (the column stays NULL rather than wrong). */
+static cdb_status facade_encode_scalar(const cdb_value *v, uint8_t *buf, size_t cap,
+                                       cdb_byte_order order, size_t *out_len)
+{
+    cdb_value_writer w;
+    cdb_status s;
+    cdb_value_writer_init(&w, buf, cap, order, CDB_DECIMAL_COMPACT);
+    switch (v->type) {
+    case CDB_TYPE_BOOL:
+        s = cdb_value_write_bool(&w, v->as.boolean);
+        break;
+    case CDB_TYPE_INT:
+        s = cdb_value_write_int(&w, v->as.i64);
+        break;
+    case CDB_TYPE_F64:
+        s = cdb_value_write_f64(&w, v->as.f64);
+        break;
+    case CDB_TYPE_F32:
+        s = cdb_value_write_f32(&w, v->as.f32);
+        break;
+    case CDB_TYPE_TIMESTAMP:
+        s = cdb_value_write_timestamp(&w, v->as.ts.precision, v->as.ts.ticks);
+        break;
+    case CDB_TYPE_REF:
+        s = cdb_value_write_ref(&w, v->as.ref.store_id, v->as.ref.entry_id);
+        break;
+    case CDB_TYPE_DECIMAL:
+        s = cdb_value_write_decimal(&w, v->as.decimal.scale, v->as.decimal.unscaled,
+                                    v->as.decimal.unscaled_len);
+        break;
+    default:
+        return CDB_E_UNSUPPORTED;
+    }
+    if (s != CDB_OK) {
+        return s;
+    }
+    *out_len = cdb_value_writer_len(&w);
+    return CDB_OK;
+}
+
+/* Gives every computed scalar in the current row a stored-style encoding in
+ * q->colenc, so cdb_query_column can present it. A value with no payload and no
+ * start is one the evaluator produced (e.g. $entry_id); a NULL value stays NULL.
+ * The VM works in little-endian, so stored and re-encoded scalars match. */
+static void facade_back_computed_scalars(cdb_query *q)
+{
+    size_t fi;
+    for (fi = 0; fi < q->row.n_fields && fi < CDB_EXEC_MAX_FIELDS; fi++) {
+        cdb_value *fv = &q->row.fields[fi].val;
+        size_t enc_len = 0;
+        if (fv->type == CDB_TYPE_NULL || fv->payload != NULL || fv->start != NULL) {
+            continue;
+        }
+        if (facade_encode_scalar(fv, q->colenc + fi * CDB_FACADE_COLENC_SLOT,
+                                 CDB_FACADE_COLENC_SLOT, CDB_ORDER_LITTLE, &enc_len)
+            == CDB_OK) {
+            fv->start = q->colenc + fi * CDB_FACADE_COLENC_SLOT;
+            fv->encoded_len = enc_len;
+        }
+    }
+}
+
 cdb_status cdb_query_next(cdb_query *q, int *has_row)
 {
     cdb_status st;
@@ -644,6 +716,7 @@ cdb_status cdb_query_next(cdb_query *q, int *has_row)
         return CDB_OK;
     }
     q->has_current = 1;
+    facade_back_computed_scalars(q);
     *has_row = 1;
     return CDB_OK;
 }
