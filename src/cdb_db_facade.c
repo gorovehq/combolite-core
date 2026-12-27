@@ -60,7 +60,9 @@
  * The write/DDL path (ADR-0039) is the second untrusted-input boundary. Every
  * caller-influenced size is bounded and fail-closed (DoS controls). */
 #define CDB_FACADE_MAX_EXEC_TEXT (64u * 1024u) /* reject larger CMBQL write/DDL text */
-#define CDB_FACADE_PROC_BC_CAP (64u * 1024u)   /* compiled CMBP bytecode buffer */
+/* Compiled CMBP bytecode buffer. A string literal needs room for itself twice
+ * more while it is compiled, so this takes any text the limit above allows. */
+#define CDB_FACADE_PROC_BC_CAP (3u * CDB_FACADE_MAX_EXEC_TEXT + 1024u)
 #define CDB_FACADE_PROC_BUDGET 10000000u       /* proc-VM instruction budget (DoS bound) */
 #define CDB_FACADE_MAX_COLUMNS 256u            /* bound on a typed table's column count */
 

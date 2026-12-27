@@ -35,6 +35,16 @@ void cdb_proc_vm_init(cdb_proc_vm *vm, cdb_db *db, cdb_byte_order order, const c
     vm->last_mut_err = CDB_OK;
 }
 
+cdb_status cdb_proc_vm_last_mutation_error(const cdb_proc_vm *vm)
+{
+    return vm != NULL ? vm->last_mut_err : CDB_E_INVALID_ARG;
+}
+
+size_t cdb_proc_vm_size(void)
+{
+    return sizeof(cdb_proc_vm);
+}
+
 /* Helper to convert cdb_value to double */
 static double to_double(const cdb_value *v)
 {
@@ -196,8 +206,12 @@ static uint64_t parse_rotate_target(const cdb_value *v)
     return 0;
 }
 
-static void ensure_doc_object(cdb_db *db, const void *doc, size_t doc_len, uint8_t *obj_buf,
-                              size_t obj_cap, const void **out_body, size_t *out_len)
+/* The largest body one mutation wraps or builds on the stack; a longer one is
+ * CDB_E_BUFFER_TOO_SMALL, never a shortened body. */
+#define PROC_BODY_BUF 8192u
+
+static cdb_status ensure_doc_object(cdb_db *db, const void *doc, size_t doc_len, uint8_t *obj_buf,
+                                    size_t obj_cap, const void **out_body, size_t *out_len)
 {
     cdb_value v;
     if (doc != NULL && doc_len > 0
@@ -208,7 +222,7 @@ static void ensure_doc_object(cdb_db *db, const void *doc, size_t doc_len, uint8
         && v.type == CDB_TYPE_OBJECT) {
         *out_body = doc;
         *out_len = doc_len;
-        return;
+        return CDB_OK;
     }
     cdb_value_writer w;
     cdb_value_writer_init(&w, obj_buf, obj_cap, db->pager.order, CDB_DECIMAL_COMPACT);
@@ -218,10 +232,12 @@ static void ensure_doc_object(cdb_db *db, const void *doc, size_t doc_len, uint8
     cdb_value_end_object(&w);
     *out_body = obj_buf;
     *out_len = cdb_value_writer_len(&w);
+    return w.error;
 }
 
-static void ensure_doc_patch(cdb_db *db, const void *patch, size_t patch_len, uint8_t *patch_buf,
-                             size_t patch_cap, const void **out_patch, size_t *out_len)
+static cdb_status ensure_doc_patch(cdb_db *db, const void *patch, size_t patch_len,
+                                   uint8_t *patch_buf, size_t patch_cap, const void **out_patch,
+                                   size_t *out_len)
 {
     cdb_value v;
     if (patch != NULL && patch_len > 0
@@ -232,7 +248,7 @@ static void ensure_doc_patch(cdb_db *db, const void *patch, size_t patch_len, ui
         && v.type == CDB_TYPE_ARRAY) {
         *out_patch = patch;
         *out_len = patch_len;
-        return;
+        return CDB_OK;
     }
     cdb_value_writer w;
     cdb_value_writer_init(&w, patch_buf, patch_cap, db->pager.order, CDB_DECIMAL_COMPACT);
@@ -247,6 +263,7 @@ static void ensure_doc_patch(cdb_db *db, const void *patch, size_t patch_len, ui
     cdb_value_end_array(&w);
     *out_patch = patch_buf;
     *out_len = cdb_value_writer_len(&w);
+    return w.error;
 }
 
 static cdb_status resolve_store_id(cdb_db *db, const cdb_value *v, uint64_t *out_store_id)
@@ -326,7 +343,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         size_t summary_len = 0;
         const char *doc = "";
         size_t doc_len = 0;
-        uint8_t wrap_buf[512];
+        uint8_t wrap_buf[PROC_BODY_BUF];
         const void *final_doc = NULL;
         size_t final_len = 0;
 
@@ -341,7 +358,10 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (argc >= 3 && vm->regs[args[2]].type != CDB_TYPE_NULL) {
             reg_get_str(&vm->regs[args[2]], &summary, &summary_len);
         }
-        ensure_doc_object(vm->db, doc, doc_len, wrap_buf, sizeof(wrap_buf), &final_doc, &final_len);
+        st = ensure_doc_object(vm->db, doc, doc_len, wrap_buf, sizeof(wrap_buf), &final_doc,
+                               &final_len);
+        if (st != CDB_OK)
+            break;
         st = cdb_doc_insert(vm->db, store, summary, summary_len, final_doc, final_len, &entry);
         if (st == CDB_OK && out_val) {
             cdb_eval_make_int(out_val, (int64_t)entry);
@@ -355,7 +375,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         size_t summary_len = 0;
         const char *doc = "";
         size_t doc_len = 0;
-        uint8_t wrap_buf[512];
+        uint8_t wrap_buf[PROC_BODY_BUF];
         const void *final_doc = NULL;
         size_t final_len = 0;
 
@@ -371,7 +391,10 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (argc >= 4 && vm->regs[args[3]].type != CDB_TYPE_NULL) {
             reg_get_str(&vm->regs[args[3]], &summary, &summary_len);
         }
-        ensure_doc_object(vm->db, doc, doc_len, wrap_buf, sizeof(wrap_buf), &final_doc, &final_len);
+        st = ensure_doc_object(vm->db, doc, doc_len, wrap_buf, sizeof(wrap_buf), &final_doc,
+                               &final_len);
+        if (st != CDB_OK)
+            break;
         st = cdb_doc_replace(vm->db, store, entry, summary, summary_len, final_doc, final_len);
         if (out_val)
             cdb_eval_make_int(out_val, (int64_t)st);
@@ -382,7 +405,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         uint64_t store = 0, entry = 0;
         const char *patch = "";
         size_t patch_len = 0;
-        uint8_t wrap_buf[512];
+        uint8_t wrap_buf[PROC_BODY_BUF];
         const void *final_patch = NULL;
         size_t final_len = 0;
 
@@ -395,8 +418,10 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             break;
         entry = reg_get_u64(&vm->regs[args[1]]);
         reg_get_str(&vm->regs[args[2]], &patch, &patch_len);
-        ensure_doc_patch(vm->db, patch, patch_len, wrap_buf, sizeof(wrap_buf), &final_patch,
-                         &final_len);
+        st = ensure_doc_patch(vm->db, patch, patch_len, wrap_buf, sizeof(wrap_buf), &final_patch,
+                              &final_len);
+        if (st != CDB_OK)
+            break;
         st = cdb_doc_patch(vm->db, store, entry, final_patch, final_len);
         if (out_val)
             cdb_eval_make_int(out_val, (int64_t)st);
@@ -423,7 +448,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         uint64_t store = 0, entry = 0;
         const char *row = "";
         size_t row_len = 0;
-        uint8_t wrap_buf[512];
+        uint8_t wrap_buf[PROC_BODY_BUF];
         const void *final_row = NULL;
         size_t final_len = 0;
 
@@ -435,7 +460,10 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (st != CDB_OK)
             break;
         reg_get_str(&vm->regs[args[1]], &row, &row_len);
-        ensure_doc_object(vm->db, row, row_len, wrap_buf, sizeof(wrap_buf), &final_row, &final_len);
+        st = ensure_doc_object(vm->db, row, row_len, wrap_buf, sizeof(wrap_buf), &final_row,
+                               &final_len);
+        if (st != CDB_OK)
+            break;
         st = cdb_table_insert(vm->db, store, final_row, final_len, &entry);
         if (st == CDB_OK && out_val) {
             cdb_eval_make_int(out_val, (int64_t)entry);
@@ -455,7 +483,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             uint64_t fid;
             uint8_t vreg;
         } cols[CDB_PROC_MAX_INSERT_COLS];
-        uint8_t row_buf[8192];
+        uint8_t row_buf[PROC_BODY_BUF];
         cdb_value_writer vw;
 
         if (argc < 1u || (((unsigned)argc - 1u) & 1u) != 0u) {
@@ -533,7 +561,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         uint64_t store = 0, entry = 0;
         const char *changes = "";
         size_t ch_len = 0;
-        uint8_t wrap_buf[512];
+        uint8_t wrap_buf[PROC_BODY_BUF];
         const void *final_changes = NULL;
         size_t final_len = 0;
 
@@ -546,8 +574,10 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             break;
         entry = reg_get_u64(&vm->regs[args[1]]);
         reg_get_str(&vm->regs[args[2]], &changes, &ch_len);
-        ensure_doc_object(vm->db, changes, ch_len, wrap_buf, sizeof(wrap_buf), &final_changes,
-                          &final_len);
+        st = ensure_doc_object(vm->db, changes, ch_len, wrap_buf, sizeof(wrap_buf), &final_changes,
+                               &final_len);
+        if (st != CDB_OK)
+            break;
         st = cdb_table_update(vm->db, store, entry, final_changes, final_len);
         if (out_val)
             cdb_eval_make_int(out_val, (int64_t)st);
@@ -1347,9 +1377,12 @@ cdb_status cdb_proc_exec(cdb_proc_vm *vm, const uint8_t *bytecode, size_t len, c
         return CDB_E_MALFORMED;
     p += vlen;
 
-    if ((size_t)(end - p) < bc_len)
+    /* The stated length must be the bytes supplied: running a shorter prefix
+     * would drop statements and still report success. */
+    if ((uint64_t)(end - p) < bc_len)
         return CDB_E_TRUNCATED;
-    end = p + bc_len;
+    if ((uint64_t)(end - p) > bc_len)
+        return CDB_E_MALFORMED;
 
     /* Pre-load parameter registers */
     for (i = 0; i < n_params && i < vm->n_params && i < n_regs; i++) {
@@ -1855,9 +1888,9 @@ static cdb_status w_bytes(cdb_proc_writer *w, const uint8_t *data, size_t n)
 {
     if (w->error != CDB_OK)
         return w->error;
-    if (w->len + n > w->cap)
+    if (n > w->cap - w->len)
         return (w->error = CDB_E_BUFFER_TOO_SMALL);
-    memcpy(w->buf + w->len, data, n);
+    memmove(w->buf + w->len, data, n); /* data may lie further up in buf: the compiler's literals */
     w->len += n;
     update_len(w);
     return CDB_OK;

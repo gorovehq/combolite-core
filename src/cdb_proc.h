@@ -154,6 +154,13 @@ void cdb_proc_vm_init(cdb_proc_vm *vm, cdb_db *db, cdb_byte_order order, const c
 /* Executes compiled bytecode inside the sandboxed VM */
 cdb_status cdb_proc_exec(cdb_proc_vm *vm, const uint8_t *bytecode, size_t len, cdb_value *out_ret);
 
+/* The VM's last_mut_err, for a binding that treats the VM as opaque: CDB_OK, or
+ * the status of the last mutation that failed while cdb_proc_exec went on and
+ * returned CDB_OK. CDB_E_INVALID_ARG for a NULL vm. */
+cdb_status cdb_proc_vm_last_mutation_error(const cdb_proc_vm *vm);
+/* sizeof(cdb_proc_vm), for such a binding to check its buffer against. */
+size_t cdb_proc_vm_size(void);
+
 /* Bytecode writer for compilers and assemblers */
 typedef struct cdb_proc_writer {
     uint8_t *buf;
