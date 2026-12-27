@@ -943,6 +943,8 @@ struct jcursor {
     int deferred;        /* stopped at a record this process cannot decrypt: the rest
                             waits, pending, for a process that can (spec 5.9.5) */
     uint64_t dropped_tx; /* with CDB_DB_DROP_UNREADABLE: the transaction given up instead */
+    cdb_journal *kept;   /* a live writer's journal, held open: it may replace the file at any
+                            time, and the offsets above are only good in this one */
 };
 
 /* The merge order (spec 5.9.2): stamp, then slot, then counter. */
@@ -1016,6 +1018,13 @@ static cdb_status verify_commit_sig(cdb_db *db, const cdb_record *r)
     return CDB_OK;
 }
 
+static void cursor_close(struct jcursor *c)
+{
+    if (c->kept != NULL)
+        cdb_storage_close(&c->kept->st);
+    c->kept = NULL;
+}
+
 /* Moves the cursor to its journal's next committed transaction above the
  * slot's mark (c->have is 0 when there is none), noting the highest
  * committed counter on the way.
@@ -1029,21 +1038,21 @@ static cdb_status verify_commit_sig(cdb_db *db, const cdb_record *r)
 static cdb_status scan_next(cdb_db *db, struct jcursor *c)
 {
     uint64_t off = c->off, start = 0, cur = 0;
+    cdb_journal *j = c->kept != NULL ? c->kept : &db->rj;
     cdb_status s;
 
     c->have = 0;
-    if ((s = open_journal(db, c->slot)) != CDB_OK)
+    if (c->kept == NULL && (s = open_journal(db, c->slot)) != CDB_OK)
         return s;
     for (;;) {
         cdb_record r;
         uint64_t next;
-        if ((s = read_record(db, &db->rj, off, db->cfg.record_buf, db->cfg.record_buf_size, &r,
-                             &next))
+        if ((s = read_record(db, j, off, db->cfg.record_buf, db->cfg.record_buf_size, &r, &next))
             != CDB_OK) {
             /* The operator gave such records up: only the transaction that
              * holds one is dropped, and the rest merges (spec 5.9.1). */
             if (s == CDB_E_SECURITY && (db->cfg.flags & CDB_DB_DROP_UNREADABLE)) {
-                c->dropped_tx = cdb_load_u64(db->cfg.record_buf + 16, db->rj.order);
+                c->dropped_tx = cdb_load_u64(db->cfg.record_buf + 16, j->order);
                 if (cur == c->dropped_tx)
                     cur = 0;
                 off = next;
@@ -1055,7 +1064,8 @@ static cdb_status scan_next(cdb_db *db, struct jcursor *c)
                 c->deferred = 1;
                 c->have = 0;
                 c->off = cur != 0 ? start : off;
-                cdb_storage_close(&db->rj_st);
+                if (c->kept == NULL)
+                    cdb_storage_close(&db->rj_st);
                 return CDB_OK;
             }
             break;
@@ -1095,7 +1105,8 @@ static cdb_status scan_next(cdb_db *db, struct jcursor *c)
         off = next;
     }
     c->off = off;
-    cdb_storage_close(&db->rj_st);
+    if (c->kept == NULL)
+        cdb_storage_close(&db->rj_st);
     return CDB_OK;
 }
 
@@ -1103,7 +1114,11 @@ static cdb_status scan_next(cdb_db *db, struct jcursor *c)
  * damaged or foreign journal, or one whose next transaction would need an
  * archive state newer than this one, is set aside instead. *usable is 1 when
  * the cursor is ready. */
-static cdb_status cursor_open(cdb_db *db, unsigned slot, struct jcursor *c, int *usable)
+/* gone: the slot has no live writer. keep: where to hold the journal open
+ * while the cursor has a transaction to apply (c->kept), or NULL when no
+ * other process can replace the file. */
+static cdb_status cursor_open(cdb_db *db, unsigned slot, int gone, cdb_journal *keep,
+                              struct jcursor *c, int *usable)
 {
     char path[CDB_DB_PATH_MAX], tmp[CDB_DB_PATH_MAX];
     int exists, foreign;
@@ -1116,7 +1131,7 @@ static cdb_status cursor_open(cdb_db *db, unsigned slot, struct jcursor *c, int 
     /* A .new journal on a slot with no live writer is left only by a crash
      * during rotation, before the rename; the old journal was still the real
      * one, so it is discarded. */
-    if (!db->coord.peers[slot].live && (slot != db->coord.me.slot || db->journal_st.ops == NULL)) {
+    if (gone) {
         if ((s = env_exists(db, tmp, &exists)) != CDB_OK)
             return s;
         if (exists && (s = env_remove(db, tmp)) != CDB_OK)
@@ -1133,11 +1148,21 @@ static cdb_status cursor_open(cdb_db *db, unsigned slot, struct jcursor *c, int 
         memcmp(db->rj.hdr.db_id, db->pager.hs.record.db_id, 16) != 0 || db->rj.hdr.slot != slot;
     c->unsealed = db->rj.hdr.unsealed_seq;
     c->off = CDB_JOURNAL_HEADER_SIZE;
-    cdb_storage_close(&db->rj_st);
+    if (keep != NULL && !foreign) {
+        *keep = db->rj;
+        c->kept = keep;
+        memset(&db->rj_st, 0, sizeof db->rj_st); /* closed through c->kept */
+    } else {
+        cdb_storage_close(&db->rj_st);
+    }
     if (foreign)
         return set_aside(db, path); /* another database's, or another slot's */
-    if ((s = mark_get(db, slot, &c->mark)) != CDB_OK || (s = scan_next(db, c)) != CDB_OK)
+    if ((s = mark_get(db, slot, &c->mark)) != CDB_OK || (s = scan_next(db, c)) != CDB_OK) {
+        cursor_close(c);
         return s;
+    }
+    if (!c->have)
+        cursor_close(c);
     /* Its transactions apply only onto the archive state it was started
      * from, or a later one that other slots' reconciliations made (spec
      * 14.4.6 rule 3, 14.4.7). Nothing to apply: no state is needed. */
@@ -1432,16 +1457,49 @@ static int on_journal_name(void *arg, const char *name)
     return 0;
 }
 
+/* Live writers' journals one merge takes: each stays open until the merge is
+ * done, and the environment allows few open files. The rest wait for the next
+ * merge. One more is opened to see whether it holds anything. */
+#define CDB_DB_MERGE_LIVE 6u
+
+/* What a merge holds, given back however it ends. */
+struct merge_holds {
+    uint8_t slots[(CDB_COORD_SLOTS_MAX + 7u) / 8u]; /* bit s: slot s's lock */
+    uint8_t made[(CDB_COORD_SLOTS_MAX + 7u) / 8u];  /* bit s: and the lock made its file */
+    cdb_journal live[CDB_DB_MERGE_LIVE + 1u];
+};
+
+static cdb_status merge_held(cdb_db *db, int keep_in_use, struct jcursor *cur,
+                             struct merge_holds *h);
+
 static cdb_status merge_journals(cdb_db *db, int keep_in_use)
 {
     struct jcursor cur[CDB_DB_MERGE_CURSORS];
+    struct merge_holds h;
+    cdb_status s;
+    unsigned i;
+    memset(cur, 0, sizeof cur);
+    memset(&h, 0, sizeof h);
+    s = merge_held(db, keep_in_use, cur, &h);
+    for (i = 0; i < CDB_DB_MERGE_CURSORS; i++)
+        cursor_close(&cur[i]);
+    for (i = 0; i < db->coord.nslots; i++)
+        if (((unsigned)h.slots[i >> 3] >> (i & 7u)) & 1u)
+            cdb_coord_release_slot(&db->coord, i,
+                                   (int)(((unsigned)h.made[i >> 3] >> (i & 7u)) & 1u));
+    return s;
+}
+
+static cdb_status merge_held(cdb_db *db, int keep_in_use, struct jcursor *cur,
+                             struct merge_holds *h)
+{
     uint8_t jbm[(CDB_COORD_SLOTS_MAX + 7u) / 8u]; /* bounded, stack: journal slots */
     struct journal_scan js;
     int in_use = (journal_slot(db)->state & COMPANION_IN_USE) != 0;
     int recovering = !keep_in_use && db->journal_st.ops == NULL;
     int exists, usable, marks_moved = 0, has_blocks = 0, removed = 0;
     uint64_t base_wm = watermark_of(db);
-    unsigned n = 0, slot, i, merge_hi;
+    unsigned n = 0, nlive = 0, k, slot, i, merge_hi;
     struct ws_ring_acc ws_acc; /* #60 B1: folded write-set keys for the ring */
     cdb_status s;
 
@@ -1463,15 +1521,31 @@ static cdb_status merge_journals(cdb_db *db, int keep_in_use)
         return s;
     merge_hi = db->coord.hi > js.hi ? db->coord.hi : js.hi;
     db->applied = base_wm;
-    for (slot = 0; slot < merge_hi; slot++) {
+    for (k = 0; k < merge_hi; k++) {
         cdb_coord_rec srec;
         int svalid = 0, slot_in_use = 0;
-        int dead, has_journal = (int)((unsigned)(jbm[slot >> 3] >> (slot & 7u)) & 1u);
+        int dead, has_journal;
+        /* Each merge starts at another slot, so none always waits when there
+         * are more live writers than one merge takes. */
+        slot = (unsigned)((k + base_wm) % merge_hi);
+        has_journal = (int)((unsigned)(jbm[slot >> 3] >> (slot & 7u)) & 1u);
         if (slot != db->coord.me.slot && !cdb_coord_slot_listed(&db->coord, slot) && !has_journal)
             continue; /* no coord file and no journal: nothing to merge, and no open for it */
         if (n == CDB_DB_MERGE_CURSORS)
             return CDB_E_OUT_OF_BUDGET; /* more journal slots than one merge folds */
         dead = slot != db->coord.me.slot && !db->coord.peers[slot].live;
+        /* A dead slot is merged under its lock, taken before anything of it is
+         * read, so no process takes it over meanwhile (spec 5.9.5). */
+        if (slot != db->coord.me.slot && db->coord.use_locks && db->coord.held[slot] == NULL) {
+            int listed = cdb_coord_slot_listed(&db->coord, slot);
+            if ((s = cdb_coord_hold_slot(&db->coord, slot, &dead)) != CDB_OK)
+                return s;
+            if (dead) {
+                h->slots[slot >> 3] |= (uint8_t)(1u << (slot & 7u));
+                if (!listed)
+                    h->made[slot >> 3] |= (uint8_t)(1u << (slot & 7u));
+            }
+        }
         if (slot == db->coord.me.slot) {
             srec = db->coord.me;
             svalid = 1;
@@ -1484,8 +1558,19 @@ static cdb_status merge_journals(cdb_db *db, int keep_in_use)
         }
         if (svalid && srec.nranges > 0)
             has_blocks = 1;
-        if ((s = cursor_open(db, slot, &cur[n], &usable)) != CDB_OK)
+        if (slot == db->coord.me.slot)
+            s = cursor_open(db, slot, db->journal_st.ops == NULL, NULL, &cur[n], &usable);
+        else
+            s = cursor_open(db, slot, dead, dead ? NULL : &h->live[nlive], &cur[n], &usable);
+        if (s != CDB_OK)
             return s;
+        if (cur[n].kept != NULL && nlive++ == CDB_DB_MERGE_LIVE) {
+            nlive--;
+            cursor_close(&cur[n]);
+            cur[n].have = 0;
+            cur[n].top = 0; /* nothing of it is merged: its mark stays */
+            cur[n].deferred = 1;
+        }
         if (slot_in_use && (!usable || db->set_aside) && !(db->cfg.flags & CDB_DB_ACCEPT_LOSS))
             return CDB_E_CORRUPT; /* changes may have been lost (spec 1.12.5, 14.4.7 rule 7) */
         if (!usable && dead && svalid) {
@@ -1496,7 +1581,8 @@ static cdb_status merge_journals(cdb_db *db, int keep_in_use)
         }
         if (usable || (dead && svalid)) {
             cur[n].dead_slot = dead && svalid;
-            cur[n].dead_hwm = dead && svalid ? srec.tx_hwm : 0;
+            /* The first counter not reserved: the next owner may start there. */
+            cur[n].dead_hwm = dead && svalid && srec.tx_hwm > 0 ? srec.tx_hwm - 1u : 0;
             n++;
         }
     }
@@ -1510,11 +1596,12 @@ static cdb_status merge_journals(cdb_db *db, int keep_in_use)
                 best = &cur[i];
         if (best == NULL)
             break;
-        if ((s = open_journal(db, best->slot)) != CDB_OK)
+        if (best->kept == NULL && (s = open_journal(db, best->slot)) != CDB_OK)
             return s;
-        s = apply_range(db, &db->rj, best->tx_id, best->start, best->commit_at, db->applied + 1u,
-                        best->rollbacks, &ws_acc);
-        cdb_storage_close(&db->rj_st);
+        s = apply_range(db, best->kept != NULL ? best->kept : &db->rj, best->tx_id, best->start,
+                        best->commit_at, db->applied + 1u, best->rollbacks, &ws_acc);
+        if (best->kept == NULL)
+            cdb_storage_close(&db->rj_st);
         if (s != CDB_OK)
             return s;
         db->applied++;
@@ -2003,6 +2090,7 @@ cdb_status cdb_db_open(cdb_db *db, const cdb_env *env, const char *base, const c
  * sets are set up: open or create the archive, join the coordinators, and
  * either recover and take a standing baton (when alone) or start in private
  * overlay mode (when other processes are already live). */
+#define JOIN_TRIES 20u /* times an open meets another process removing the folder */
 static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg,
                           const cdb_header *create)
 {
@@ -2087,14 +2175,24 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
          * count with no heap (ADR-0013 C2). A larger slot count env-allocs. */
         void *cwork = cfg->coord_work;
         size_t cwork_size = cfg->coord_work_size;
+        unsigned tries;
         if (cwork == NULL) {
             cwork = db->coord_work_buf;
             cwork_size = sizeof db->coord_work_buf;
         }
-        if ((s = cdb_coord_join_work(&db->coord, &db->env, db->coorddir, db->pager.hs.record.db_id,
-                                     db->pager.order, &cfg->coord, journal_adoptable, db, cwork,
-                                     cwork_size))
-            != CDB_OK)
+        for (tries = 0;; tries++) {
+            s = cdb_coord_join_work(&db->coord, &db->env, db->coorddir, db->pager.hs.record.db_id,
+                                    db->pager.order, &cfg->coord, journal_adoptable, db, cwork,
+                                    cwork_size);
+            if (s != CDB_E_NOT_FOUND || tries == JOIN_TRIES)
+                break;
+            /* The last process to close removed the folder after it was made
+             * above: make it again. */
+            if ((s = db->env.ops->mkdir(db->env.ctx, db->workdir)) != CDB_OK
+                || (s = env_sync_dir(db, db->parent)) != CDB_OK)
+                return s;
+        }
+        if (s != CDB_OK)
             return s;
     }
     journal_paths(db, db->coord.me.slot, db->journal_path, db->journal_tmp);
@@ -2109,11 +2207,22 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
     db->has_catalog = 1;
 
     /* Recovery only when alone, holding every other slot, so no newcomer
-     * adopts a journal that recovery removes (spec 5.9.5, 14.4.7 rule 9). */
-    if ((s = cdb_coord_hold_all(&db->coord, 0, &alone)) != CDB_OK)
+     * adopts a journal that recovery removes, and coord/lock, so none starts
+     * one in a new slot (spec 5.9.5, 14.4.7 rule 9). */
+    if ((s = cdb_coord_hold_all(&db->coord, 1, &alone)) != CDB_OK)
         return s;
     if (alone) {
         int granted = 0;
+        uint64_t seen = db->pager.hs.record.committed_seq;
+        /* Whoever was there until now may have committed since the archive was
+         * read. From here on nobody else can. */
+        if ((s = pin_archive(db)) != CDB_OK)
+            return s;
+        if (db->pager.hs.record.committed_seq != seen
+            && (s = cdb_catalog_open(&db->catalog, &db->pager, &cfg->catalog_work,
+                                     cfg->catalog_page))
+                   != CDB_OK)
+            return s;
         if ((s = cdb_coord_baton_take(&db->coord, 0, &granted)) != CDB_OK)
             return s;
         if (!granted)
@@ -2143,7 +2252,7 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
         db->last_tx = db->my_mark;
         /* A dead slot taken over while others are live adopts its journal
          * (spec 5.9.1, 14.4.7 rule 9). */
-        if ((s = cursor_open(db, db->coord.me.slot, &c, &usable)) != CDB_OK)
+        if ((s = cursor_open(db, db->coord.me.slot, 1, NULL, &c, &usable)) != CDB_OK)
             return s;
         if ((db->coord.me.flags & CDB_COORD_JOURNAL) && (!usable || db->set_aside)
             && !(db->cfg.flags & CDB_DB_ACCEPT_LOSS))
@@ -2935,7 +3044,7 @@ static cdb_status check_slot_collisions(cdb_db *db, unsigned slot, uint64_t my_s
 {
     char path[CDB_DB_PATH_MAX];
     uint64_t mark = 0;
-    int exists, waiting = 0;
+    int exists, waiting = 0, looked = 0, dead = 0;
     int64_t wait_start = 0;
     cdb_status s;
 
@@ -3048,9 +3157,26 @@ static cdb_status check_slot_collisions(cdb_db *db, unsigned slot, uint64_t my_s
         if (cur_tx != 0 && cur_prepared && cur_overlap) {
             int64_t step, now;
             uint64_t bound;
+            if (dead)
+                return CDB_OK; /* read since its writer died: it can never commit (spec 5.9.4) */
+            if (db->coord.have_mono) {
+                /* Is its writer alive? The first look is a fresh one. If it is
+                 * not, read the journal once more: it may have committed
+                 * between that read and its end. */
+                if (!looked && (s = cdb_coord_beat(&db->coord, 1)) != CDB_OK) {
+                    if (s == CDB_E_BUSY)
+                        db->failed = 1; /* the slot was lost (as in beat_only) */
+                    return s;
+                }
+                looked = 1;
+                if (!db->coord.peers[slot].live) {
+                    dead = 1;
+                    continue;
+                }
+            }
             if (prep_stamp < my_stamp || (prep_stamp == my_stamp && slot < db->coord.me.slot))
                 return CDB_E_COLLISION;
-            if (!db->coord.have_mono || db->env.ops->sleep == NULL || !db->coord.peers[slot].live)
+            if (!db->coord.have_mono || db->env.ops->sleep == NULL)
                 return CDB_OK;
             /* #42 FR1 (spec 5.9.4/5.9.5): bound the wait by the holder's
              * published completion estimate plus a margin, under a hard cap, so
@@ -3072,8 +3198,6 @@ static cdb_status check_slot_collisions(cdb_db *db, unsigned slot, uint64_t my_s
             (void)db->env.ops->sleep(db->env.ctx, step);
             if ((s = beat_only(db)) != CDB_OK)
                 return s;
-            if (!db->coord.peers[slot].live)
-                return CDB_OK;
             continue;
         }
         return CDB_OK;
@@ -3191,6 +3315,22 @@ static int wsring_allows_straddle(cdb_db *db, const cdb_header_state *hs)
     return allow;
 }
 
+/* CDB_E_COLLISION if another process reconciled into the archive since this
+ * transaction's view and may have changed what it writes (spec 5.9.4). */
+static cdb_status check_straddle(cdb_db *db)
+{
+    cdb_header_state hs;
+    cdb_status s;
+    if (cdb_coord_baton_held(&db->coord) && db->coord.live_others == 0)
+        return CDB_OK;
+    if ((s = cdb_header_open(&db->archive_st, &hs)) != CDB_OK)
+        return s;
+    if (hs.record.committed_seq != db->pager.hs.record.committed_seq
+        && !wsring_allows_straddle(db, &hs))
+        return CDB_E_COLLISION;
+    return CDB_OK;
+}
+
 /* The coordination half of a commit (spec 5.9.4), run while the transaction
  * is still marked open so that heartbeats taken while it waits (the settle
  * interval, a joiner's first-commit wait, waiting out a later prepare) never
@@ -3223,18 +3363,21 @@ static cdb_status coordinate_commit(cdb_db *db, uint64_t *stamp)
      * consult is fail-closed, so a disjoint writer proceeds while a
      * reconciled-away overlap -- and anything the ring cannot prove -- is still
      * rejected, exactly as before (ADR-0004). */
-    if (!cdb_coord_baton_held(&db->coord) || db->coord.live_others > 0) {
-        cdb_header_state hs;
-        if ((s = cdb_header_open(&db->archive_st, &hs)) != CDB_OK)
-            return s;
-        if (hs.record.committed_seq != db->pager.hs.record.committed_seq
-            && !wsring_allows_straddle(db, &hs))
-            return CDB_E_COLLISION;
-    }
+    if ((s = check_straddle(db)) != CDB_OK)
+        return s;
 
     *stamp = next_stamp(db);
-    if (db->coord.live_others == 0)
-        return CDB_OK; /* only coordinator: no prepare, settle or scan */
+    if (db->coord.live_others == 0) {
+        /* Only coordinator: nobody to prepare for or settle with. But a peer that
+         * closed, or died, without the baton leaves its committed transactions
+         * in its journal until someone reconciles them (spec 5.9.1). This
+         * session's view may lack them, so they still count as earlier writers. */
+        if (db->coord.journals_others == 0)
+            return CDB_OK;
+        if ((s = check_collisions(db, db->journal.end, *stamp)) != CDB_OK)
+            return s;
+        return check_straddle(db);
+    }
 
     /* Prepare, settle, scan (spec 5.9.4, 14.4.7 rule 4). */
     {
@@ -3254,7 +3397,12 @@ static cdb_status coordinate_commit(cdb_db *db, uint64_t *stamp)
      * cache shares it, so no sync is needed for them to see it. */
     if (db->coord.have_mono && db->env.ops->sleep != NULL && db->coord.cfg.settle_ns > 0)
         (void)db->env.ops->sleep(db->env.ctx, db->coord.cfg.settle_ns);
-    return check_collisions(db, prep_at, *stamp);
+    if ((s = check_collisions(db, prep_at, *stamp)) != CDB_OK)
+        return s;
+    /* Again: a peer may have reconciled since the first look, and removed or
+     * rotated its journal before the scan reached it. What the scan could no
+     * longer find is then in the archive. */
+    return check_straddle(db);
 }
 
 static cdb_status tx_commit_locked(cdb_db *db)
@@ -3287,6 +3435,12 @@ static cdb_status tx_commit_locked(cdb_db *db)
         db->tx_nonjournaled_count = 0; /* #67: clear crossing count with in_tx */
         if (as != CDB_OK)
             return as;
+        /* Alone, what it collided with is in the journal of a process that is
+         * gone: nobody else will merge it, so without this every retry would
+         * collide again. */
+        if (s == CDB_E_COLLISION && db->op_depth <= 1 && db->coord.live_others == 0
+            && db->coord.journals_others > 0 && (as = cdb_db_reconcile(db)) != CDB_E_BUSY)
+            return as != CDB_OK ? as : s;
         /* A rejected writer moves to the current archive at once, so its
          * retry sees what it collided with (spec 5.9.4). */
         if (s == CDB_E_COLLISION && db->op_depth <= 1 && !cdb_coord_baton_held(&db->coord)
@@ -4260,12 +4414,13 @@ static void db_wipe_crypto(cdb_db *db)
  * transaction is aborted. */
 /* Closing alongside a live process without the baton (spec 5.9.1). The
  * private pages go with the overlay; the journal is durable already, or is
- * made so here. With nothing left to merge, the files are removed as on any
- * close; otherwise the journal stays and the slot is recorded as closed with
- * its journal pending, for the baton holder to merge. */
+ * made so here. The journal stays even with nothing left to merge, and the
+ * slot is recorded as closed with its journal pending: the header still says
+ * a session may hold changes, so a process that is just joining, and may be
+ * alone by the time it looks, must find it (spec 5.9.5). The last process to
+ * close removes the files. */
 static cdb_status close_pending(cdb_db *db)
 {
-    int keep = db->last_tx > db->my_mark || db->coord.me.nranges > 0;
     cdb_status s;
 
     if (db->unsynced > 0) {
@@ -4280,19 +4435,14 @@ static cdb_status close_pending(cdb_db *db)
         if ((s = env_remove(db, db->overlay_path)) != CDB_OK && s != CDB_E_NOT_FOUND)
             return s;
     }
-    if (keep) {
-        cdb_storage_close(&db->journal_st);
-        if ((s = env_sync_dir(db, db->workdir)) != CDB_OK)
-            return s;
-        return cdb_coord_close_pending(&db->coord);
-    }
-    if ((s = cdb_coord_set_journal(&db->coord, 0)) != CDB_OK)
+    /* With everything in the archive, an empty journal is left. */
+    if (db->last_tx <= db->my_mark && db->journal.end > CDB_JOURNAL_HEADER_SIZE
+        && (s = rotate_journal(db)) != CDB_OK)
         return s;
     cdb_storage_close(&db->journal_st);
-    if ((s = env_remove(db, db->journal_path)) != CDB_OK
-        || (s = env_sync_dir(db, db->workdir)) != CDB_OK)
+    if ((s = env_sync_dir(db, db->workdir)) != CDB_OK)
         return s;
-    return cdb_coord_leave(&db->coord);
+    return cdb_coord_close_pending(&db->coord);
 }
 
 cdb_status cdb_db_close(cdb_db *db)
@@ -4362,7 +4512,7 @@ cdb_status cdb_db_close(cdb_db *db)
     stop_heartbeat_thread(db);
     db_lock(db);
 
-    if (pending) {
+    if (!alone) {
         s = close_pending(db);
         if (s != CDB_OK) {
             db_unlock(db);

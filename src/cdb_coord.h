@@ -512,6 +512,17 @@ cdb_status cdb_coord_close_pending(cdb_coord *c);
  * meanwhile creates a new coord/lock, and the folders stay. */
 cdb_status cdb_coord_remove_dir_lock(cdb_coord *c);
 
+/* Takes the lock of another process's slot, without waiting, so that nobody
+ * takes the slot over while its journal is merged (spec 5.9.5). *held is 0
+ * when a live process has it, and 1 when it is now held, until
+ * cdb_coord_release_slot. Only with the lock hook, and for a slot not held
+ * already (cdb_coord_hold_all). The lock hook creates a missing slot file. */
+cdb_status cdb_coord_hold_slot(cdb_coord *c, unsigned s, int *held);
+
+/* Releases a slot taken with cdb_coord_hold_slot. created: the slot had no
+ * file before, so the empty one the lock made is removed first. */
+void cdb_coord_release_slot(cdb_coord *c, unsigned s, int created);
+
 /* Gives up the slot without touching its files, as a crash would: closes
  * the slot file and releases every lock. */
 void cdb_coord_abandon(cdb_coord *c);

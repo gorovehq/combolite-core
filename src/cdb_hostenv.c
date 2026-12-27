@@ -442,18 +442,31 @@ static cdb_status he_lock_open(void *ctx, const char *path, int exclusive, cdb_l
     (void)ctx;
     if (path == NULL || out == NULL)
         return CDB_E_INVALID_ARG;
-    do {
-        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0)
-        return errno_status();
-    do {
-        rc = flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
-    } while (rc != 0 && errno == EINTR);
-    if (rc != 0) {
-        cdb_status s = errno == EWOULDBLOCK ? CDB_E_BUSY : CDB_E_IO;
+    for (;;) {
+        struct stat mine, named;
+        do {
+            fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0)
+            return errno_status();
+        do {
+            rc = flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            cdb_status s = errno == EWOULDBLOCK ? CDB_E_BUSY : CDB_E_IO;
+            close(fd);
+            return s;
+        }
+        if (fstat(fd, &mine) != 0) {
+            close(fd);
+            return CDB_E_IO;
+        }
+        /* The last holder may have removed the file between the open and the
+         * lock. A lock on a removed file excludes nobody, since the next
+         * process creates and locks a new one: start over with that. */
+        if (stat(path, &named) == 0 && named.st_ino == mine.st_ino && named.st_dev == mine.st_dev)
+            break;
         close(fd);
-        return s;
     }
     if ((l = (cdb_lock *)malloc(sizeof *l)) == NULL) {
         close(fd);

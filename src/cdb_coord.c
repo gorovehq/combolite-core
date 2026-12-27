@@ -2521,6 +2521,33 @@ static cdb_status hold_all_body(cdb_coord *c, int dir, int *all)
     return scan(c); /* every other slot is now known dead */
 }
 
+static cdb_status hold_slot_body(cdb_coord *c, unsigned s, int *held)
+{
+    char path[CDB_COORD_PATH];
+    cdb_status st;
+    *held = 0;
+    if (!c->joined || !c->use_locks || s >= c->nslots || s == c->me.slot || c->held[s] != NULL)
+        return CDB_E_STATE;
+    slot_path(c, s, path);
+    st = c->env.ops->lock_open(c->env.ctx, path, 1, &c->held[s]);
+    if (st == CDB_E_BUSY)
+        return CDB_OK;
+    *held = st == CDB_OK;
+    return st;
+}
+
+static void release_slot_body(cdb_coord *c, unsigned s, int created)
+{
+    char path[CDB_COORD_PATH];
+    if (c->held == NULL || s >= c->nslots || c->held[s] == NULL)
+        return;
+    if (created) {
+        slot_path(c, s, path);
+        (void)c->env.ops->remove(c->env.ctx, path); /* an empty one left behind is harmless */
+    }
+    unlock(c, &c->held[s]);
+}
+
 static cdb_status remove_slot_body(cdb_coord *c, unsigned s)
 {
     char path[CDB_COORD_PATH];
@@ -2678,6 +2705,10 @@ cdb_status cdb_coord_hold_all(cdb_coord *c, int dir, int *all)
 {
     LOCKED(hold_all_body(c, dir, all));
 }
+cdb_status cdb_coord_hold_slot(cdb_coord *c, unsigned s, int *held)
+{
+    LOCKED(hold_slot_body(c, s, held));
+}
 cdb_status cdb_coord_remove_slot(cdb_coord *c, unsigned s)
 {
     LOCKED(remove_slot_body(c, s));
@@ -2693,6 +2724,13 @@ cdb_status cdb_coord_close_pending(cdb_coord *c)
 cdb_status cdb_coord_remove_dir_lock(cdb_coord *c)
 {
     LOCKED(remove_dir_lock_body(c));
+}
+
+void cdb_coord_release_slot(cdb_coord *c, unsigned s, int created)
+{
+    mx_lock(c);
+    release_slot_body(c, s, created);
+    mx_unlock(c);
 }
 
 void cdb_coord_release_all(cdb_coord *c)
