@@ -13,6 +13,12 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Content deduplication index (M26b port, ADR-0041).** `include/combolite/cdb_dedup.h`: find an
+  entry by the hash of its content (optionally after whitespace normalization, whole or per
+  paragraph), link duplicates to the canonical entry with the `$dedup` link type, and log and query
+  telemetry events. `cdb_db_compact` now also removes index rows that no live link refers to. Public
+  stores only; entries of an enclave store are refused with `CDB_E_SECURITY`.
+
 - **Enclave directory records (M27 Slice A, `feat_m27-enclave-directory`).** An enclave is now a
   persistent catalog object (spec 14.3.4): `cdb_catalog_create_enclave` writes a kind-3 record into
   the public catalog body (key reference, current key version, rotation state, and the enclave root
