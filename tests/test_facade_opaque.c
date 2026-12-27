@@ -87,6 +87,15 @@ static void test_public_header_no_internal_names(void)
     assert_absent(h, "cdb_compile_error", "public header names cdb_compile_error");
     assert_absent(h, "cdb_eval_param", "public header names cdb_eval_param");
 
+    /* F2 (ADR-0039): the public mirror structs must not name the internal table/
+     * vector definition or the proc/compile machinery they stand in for. */
+    assert_absent(h, "cdb_table_def", "public header names cdb_table_def");
+    assert_absent(h, "cdb_table_column", "public header names cdb_table_column");
+    assert_absent(h, "cdb_vec_config", "public header names cdb_vec_config");
+    assert_absent(h, "cdb_proc_vm", "public header names cdb_proc_vm");
+    assert_absent(h, "cdb_proc_exec", "public header names cdb_proc_exec");
+    assert_absent(h, "cdb_compile_proc", "public header names cdb_compile_proc");
+
     free(h);
 }
 
@@ -115,8 +124,7 @@ static void test_facade_calls_only_engine_entrypoints(void)
         "cdb_db_query",           "cdb_eval_expr",       "cdb_eval_predicate",
         "cdb_eval_compare",       "cdb_eval_resolve",    "cdb_eval_ctx_",
         "cdb_eval_make_",         "cdb_eval_is_",        "cdb_exec_set_mock_scan",
-        "cdb_exec_row_get_field", "cdb_exec_row_copy",   "cdb_compile_proc",
-        "cdb_table_create",       "cdb_table_insert",    "cdb_table_column",
+        "cdb_exec_row_get_field", "cdb_exec_row_copy",   "cdb_table_insert",
         "cdb_db_create_store",    "cdb_db_add_schema",   "cdb_db_blob_",
         "cdb_open_enclave",       "cdb_db_open_enclave", "cdb_db_rotate_",
         "cdb_db_trigger_",        "cdb_db_crdt_",        "cdb_db_reconcile",
@@ -144,6 +152,13 @@ static void test_facade_calls_only_engine_entrypoints(void)
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_open"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_next"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_close"));
+    /* F2 (ADR-0039): the authoring primitives - compile + run a proc, and the
+     * typed table/vector create (the shapes with no CMBQL grammar). */
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_compile_proc"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_proc_vm_init"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_proc_exec"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_table_create"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_vec_create"));
     free(s);
 }
 

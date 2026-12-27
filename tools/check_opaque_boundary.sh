@@ -39,10 +39,15 @@ done < <(grep -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*"' "$header" || t
 #    The F1 query surface (ADR-0018) adds opaque cdb_query + public cdb_query_error
 #    + typed column accessors, but MUST NOT name the internal row/cursor/compile/
 #    param types it wraps - those stay in the facade .c.
+#    The F2 authoring surface (ADR-0039) adds public mirror config structs
+#    (cdb_conn_table_def / cdb_conn_column / cdb_conn_vec_config) + cdb_conn_exec,
+#    but MUST NOT name the internal table/vector definition or the proc/compile
+#    machinery they stand in for - those stay in the facade .c.
 for tok in 'struct cdb_db ' 'struct cdb_db;' 'cdb_db_config' 'cdb_pager_config' \
            'cdb_db_struct_size' 'cdb_header' 'cdb_durability ' \
            'cdb_exec_row' 'cdb_exec_cursor' 'cdb_exec_field' 'cdb_compile_error' \
-           'cdb_eval_param'; do
+           'cdb_eval_param' 'cdb_table_def' 'cdb_table_column' 'cdb_vec_config' \
+           'cdb_proc_vm' 'cdb_proc_exec' 'cdb_compile_proc'; do
   if grep -qF "$tok" "$header"; then
     report "private engine token present: $tok"
   fi

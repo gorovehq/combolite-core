@@ -22,8 +22,10 @@
 #include "cdb_header.h"   /* cdb_header, CDB_LAYOUT_ADDR64 */
 #include "cdb_index.h"    /* cdb_index_work_size, cdb_index_entries_needed */
 #include "cdb_pager.h"    /* cdb_pager_node, cdb_free_extent, zone page-log2 bounds */
-#include "cdb_table.h"    /* cdb_table_buffers_size (query-capable provisioning) */
+#include "cdb_proc.h"     /* F2 (ADR-0039): cdb_proc_vm + cdb_proc_vm_init/exec (write/DDL) */
+#include "cdb_table.h"    /* cdb_table_buffers_size; F2: cdb_table_create / cdb_table_def */
 #include "cdb_ts.h"       /* cdb_ts_work_size */
+#include "cdb_vec.h"      /* F2 (ADR-0039): cdb_vec_create / cdb_vec_config (typed vector) */
 
 /* ------------------------------------------------------------- bounds */
 
@@ -52,6 +54,15 @@
 #define CDB_FACADE_MAX_PARAMS 32u                  /* bound on bound parameters */
 #define CDB_FACADE_MAX_QUERIES 64u                 /* concurrent queries per conn */
 #define CDB_FACADE_QUERY_MAGIC 0x5147ADE1u         /* "QG ADE1": a live cdb_query */
+
+/* ----------------------------------------------------- F2 authoring bounds
+ *
+ * The write/DDL path (ADR-0039) is the second untrusted-input boundary. Every
+ * caller-influenced size is bounded and fail-closed (DoS controls). */
+#define CDB_FACADE_MAX_EXEC_TEXT (64u * 1024u) /* reject larger CMBQL write/DDL text */
+#define CDB_FACADE_PROC_BC_CAP (64u * 1024u)   /* compiled CMBP bytecode buffer */
+#define CDB_FACADE_PROC_BUDGET 10000000u       /* proc-VM instruction budget (DoS bound) */
+#define CDB_FACADE_MAX_COLUMNS 256u            /* bound on a typed table's column count */
 
 /* Query lifecycle (ADR-0018). Reused in place across cdb_query_close/open on the
  * same slot so a closed handle's memory stays valid (guarded double-close, no
@@ -242,6 +253,12 @@ static cdb_status facade_provision(cdb_conn *c, const cdb_conn_config *cfg, unsi
     c->cfg.ts_buffers = facade_alloc(c, 3u * page);
     c->cfg.ts_work = facade_alloc(c, ts_work_size);
     c->cfg.ts_work_size = ts_work_size;
+
+    /* F2 (ADR-0039): the vector model needs three page-size buffers to create a
+     * collection and insert/exact-search. vec_work (the neighbour-graph working
+     * area, dims-dependent) is a later optimization; leaving it NULL still allows
+     * create + insert + exact search. */
+    c->cfg.vec_buffers = facade_alloc(c, 3u * page);
 
     c->cfg.max_open = max_open;
 
@@ -691,4 +708,202 @@ cdb_status cdb_query_close(cdb_query *q)
     }
     facade_query_dispose(q); /* struct retained by the conn registry */
     return CDB_OK;
+}
+
+/* ----------------------------------------------------- authoring (F2)
+ *
+ * The write/DDL path (ADR-0039) is the second untrusted-input boundary - the same
+ * STRIDE profile as the F1 query path. Caller CMBQL text and parameter values
+ * cross from a possibly hostile external consumer into the engine. Mitigations
+ * enforced here:
+ *   - the statement is COMPILED (cdb_compile_proc), never string-built into an
+ *     engine call, so a malformed statement returns a typed, positional error and
+ *     never executes (T/injection);
+ *   - user data is bound as TYPED parameters, never interpolated into text
+ *     (T/injection);
+ *   - every caller-influenced size is bounded, fail-closed - text length, the
+ *     bytecode buffer, the parameter count, and a proc-VM instruction budget
+ *     (D/DoS);
+ *   - the write runs on the connection's own cdb_db, inheriting its access and
+ *     at-rest crypto - the facade opens no side channel (S/E);
+ *   - on ANY error every byte the facade allocated is freed and the typed status
+ *     is returned; no partial facade state escapes (fail-closed, owner-bound).
+ * This layer stays THIN: it drives cdb_compile_proc + cdb_proc_vm_init/exec and
+ * the typed-create engine entry points, and adds no engine logic
+ * (tools/check_no_engine_logic.sh). */
+
+cdb_status cdb_conn_exec(cdb_conn *c, const char *cmbql, size_t len, const cdb_value *params,
+                         size_t n_params, cdb_query_error *err)
+{
+    cdb_compile_error cerr;
+    cdb_proc_vm *vm;
+    uint8_t *bc;
+    size_t bc_len = 0;
+    cdb_value ret;
+    cdb_status st;
+
+    if (err != NULL) {
+        memset(err, 0, sizeof *err);
+    }
+    if (c == NULL || !c->open || cmbql == NULL || len == 0) {
+        return CDB_E_INVALID_ARG;
+    }
+    /* Bound the untrusted statement text (DoS control, fail-closed). */
+    if (len > CDB_FACADE_MAX_EXEC_TEXT) {
+        if (err != NULL) {
+            err->code = CDB_E_INVALID_ARG;
+        }
+        return CDB_E_INVALID_ARG;
+    }
+    if (n_params > CDB_FACADE_MAX_PARAMS || (params == NULL && n_params != 0)) {
+        return CDB_E_INVALID_ARG; /* bounded, fail-closed */
+    }
+
+    bc = malloc(CDB_FACADE_PROC_BC_CAP);
+    vm = malloc(sizeof *vm); /* the proc VM is large; heap it, never the core stack */
+    if (bc == NULL || vm == NULL) {
+        free(bc);
+        free(vm);
+        return CDB_E_OUT_OF_BUDGET;
+    }
+
+    /* Compile CMBQL text -> CMBP bytecode against this connection's catalog. A
+     * parse error is typed and positional; it never executes garbage. */
+    memset(&cerr, 0, sizeof cerr);
+    st = cdb_compile_proc(cmbql, len, cdb_db_catalog(&c->db), bc, CDB_FACADE_PROC_BC_CAP, &bc_len,
+                          &cerr);
+    if (st != CDB_OK) {
+        facade_map_compile_error(err, st, &cerr);
+        free(bc);
+        free(vm);
+        return st;
+    }
+
+    /* Test-only chaos lever: a VALID statement compiles, but the mutation is
+     * skipped - so a later read-back assert goes red, proving test_facade_exec
+     * actually exercises the write (ADR-0039 red->green). Surgical: it does not
+     * make a malformed statement falsely succeed (compile already ran). Never set
+     * in production. */
+    if (getenv("CDB_FACADE_EXEC_CHAOS") != NULL) {
+        free(bc);
+        free(vm);
+        return CDB_OK;
+    }
+
+    /* Run on the connection's own database, little-endian (the VM working order;
+     * on-disk byte order is handled at the pager, not the VM), under a bounded
+     * instruction budget. Status-only: the RETURN value is not exposed - a caller
+     * reads back a generated id or row with cdb_conn_query. */
+    memset(&ret, 0, sizeof ret);
+    cdb_proc_vm_init(vm, &c->db, CDB_ORDER_LITTLE, params, (uint8_t)n_params,
+                     CDB_FACADE_PROC_BUDGET);
+    st = cdb_proc_exec(vm, bc, bc_len, &ret);
+
+    free(vm);
+    free(bc);
+    return st;
+}
+
+cdb_status cdb_conn_create_table(cdb_conn *c, const char *name, size_t len,
+                                 const cdb_conn_table_def *def, uint64_t *store)
+{
+    cdb_table_column cols[CDB_FACADE_MAX_COLUMNS];
+    cdb_table_def idef;
+    unsigned i;
+
+    if (store != NULL) {
+        *store = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0 || def == NULL ||
+        def->columns == NULL || store == NULL || def->ncolumns == 0) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (def->ncolumns > CDB_FACADE_MAX_COLUMNS) {
+        return CDB_E_INVALID_ARG; /* bounded, fail-closed */
+    }
+    if (def->npk != 0 && def->primary_key == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    for (i = 0; i < def->npk; i++) {
+        if (def->primary_key[i] >= def->ncolumns) {
+            return CDB_E_INVALID_ARG; /* a primary-key position out of range */
+        }
+    }
+
+    /* Map the public mirror columns to the internal shape (bounded copy). */
+    for (i = 0; i < def->ncolumns; i++) {
+        cols[i].name = def->columns[i].name;
+        cols[i].name_len = def->columns[i].name_len;
+        cols[i].type = def->columns[i].type;
+        cols[i].not_null = def->columns[i].not_null;
+        cols[i].default_value = def->columns[i].default_value;
+        cols[i].default_len = def->columns[i].default_len;
+    }
+
+    memset(&idef, 0, sizeof idef);
+    idef.columns = cols;
+    idef.ncolumns = def->ncolumns;
+    idef.primary_key = def->primary_key;
+    idef.npk = def->npk;
+    idef.keep = def->keep;
+    if (def->layout == CDB_CONN_TABLE_LAYOUT_ROW) {
+        idef.layout = CDB_TABLE_LAYOUT_ROW;
+    } else if (def->layout == CDB_CONN_TABLE_LAYOUT_COLUMN) {
+        idef.layout = CDB_TABLE_LAYOUT_COLUMN;
+    } else {
+        return CDB_E_INVALID_ARG; /* unknown layout: fail-closed */
+    }
+    idef.group_rows = def->group_rows;
+    idef.chunk_cap = def->chunk_cap;
+
+    /* Commits immediately; the engine rejects being inside a transaction. */
+    return cdb_table_create(&c->db, name, len, &idef, store);
+}
+
+cdb_status cdb_conn_create_vector(cdb_conn *c, const char *name, size_t len,
+                                  const cdb_conn_vec_config *cfg, uint64_t *id)
+{
+    cdb_vec_config icfg;
+    unsigned measure;
+
+    if (id != NULL) {
+        *id = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0 || cfg == NULL || id == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (cfg->dims == 0u || cfg->dims > CDB_VEC_MAX_DIMS) {
+        return CDB_E_INVALID_ARG; /* bounded, fail-closed */
+    }
+    switch (cfg->measure) {
+    case CDB_CONN_VEC_BASE:
+        measure = CDB_VEC_BASE;
+        break;
+    case CDB_CONN_VEC_COSINE:
+        measure = CDB_VEC_COSINE;
+        break;
+    case CDB_CONN_VEC_DOT:
+        measure = CDB_VEC_DOT;
+        break;
+    case CDB_CONN_VEC_EUCLIDEAN:
+        measure = CDB_VEC_EUCLIDEAN;
+        break;
+    case CDB_CONN_VEC_HAMMING:
+        measure = CDB_VEC_HAMMING;
+        break;
+    default:
+        return CDB_E_INVALID_ARG; /* unknown measure: fail-closed */
+    }
+
+    memset(&icfg, 0, sizeof icfg);
+    icfg.elem = cfg->elem;
+    icfg.dims = cfg->dims;
+    icfg.measure = measure;
+    icfg.model = cfg->model;
+    icfg.model_len = cfg->model_len;
+    icfg.model_version = cfg->model_version;
+    icfg.model_version_len = cfg->model_version_len;
+
+    /* Commits immediately; the engine rejects being inside a transaction. */
+    return cdb_vec_create(&c->db, name, len, &icfg, id);
 }
