@@ -22,6 +22,7 @@
 #include "combolite/cdb_crypto.h"
 #include "cdb_crc32c.h"
 #include "cdb_db.h"
+#include "cdb_dedup.h"
 #include "cdb_doc.h"
 #include "cdb_key.h"
 #include "cdb_link.h"
@@ -4224,6 +4225,8 @@ static cdb_status db_compact_in(cdb_db *db, uint64_t max_moves, uint64_t *moved,
         return s;
     if (db->has_catalog) {
         if ((s = reclaim_dropped_under_baton(db, &dp, &dn)) != CDB_OK)
+            return finish_archive_op(db, s);
+        if ((s = cdb_dedup_sweep_held(db, NULL)) != CDB_OK)
             return finish_archive_op(db, s);
     }
     s = finish_archive_op(db, cdb_pager_compact(&db->pager, max_moves, moved, reclaimed));
