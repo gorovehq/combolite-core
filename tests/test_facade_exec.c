@@ -363,6 +363,91 @@ static void test_exec_failclosed(void)
     close_c(c);
 }
 
+/* ---- every statement length: written whole, or an error and nothing ---- */
+static void test_exec_long_statements(void)
+{
+    static char sql[9000];
+    static char text[4200];
+    static char back[4200];
+    static const size_t extra[] = {255, 256, 500, 505, 511, 512, 513, 1000, 2000};
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    uint64_t store = 0;
+    size_t n, k;
+    int rows = 0;
+
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_exec(c, "CREATE STORE \"d\" MODEL document;", 32, NULL, 0, &err));
+    make_people(c, &store);
+
+    /* 1..160 covers every place the compiled body can cross 127 bytes, for one
+     * statement and for several in one call; then some longer ones. */
+    for (k = 1; k <= 160 + sizeof extra / sizeof extra[0]; k++) {
+        n = k <= 160 ? k : extra[k - 161];
+        memset(text, 'z', n);
+        text[n] = '\0';
+        snprintf(sql, sizeof sql, "INSERT INTO \"d\" (\"{}\", \"%s\");", text);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                      sql);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            ++rows, query_rows(c, "SELECT summary FROM Scan(\"d\")", NULL, 0), sql);
+
+        snprintf(sql, sizeof sql,
+                 "INSERT INTO \"d\" (\"{}\", \"%s\"); INSERT INTO \"d\" (\"{}\", \"b\"); "
+                 "INSERT INTO \"d\" (\"{}\", \"c\");",
+                 text);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                      sql);
+        rows += 3;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            rows, query_rows(c, "SELECT summary FROM Scan(\"d\")", NULL, 0), sql);
+
+        snprintf(sql, sizeof sql, "INSERT INTO TABLE \"people\" (id, name) VALUES (%u, \"%s\");",
+                 (unsigned)k, text);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                      sql);
+        snprintf(sql, sizeof sql, "SELECT name FROM Scan(\"people\") WHERE id == %u", (unsigned)k);
+        back[0] = '\0';
+        TEST_ASSERT_EQUAL_INT(1, query_rows(c, sql, back, sizeof back));
+        TEST_ASSERT_EQUAL_STRING(text, back);
+
+        /* The document body too, not only its summary. */
+        snprintf(sql, sizeof sql, "INSERT INTO \"d\" (\"%s\", \"s\");", text);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                      sql);
+        rows++;
+    }
+
+    /* More than the engine can take is an error, and nothing is written. */
+    memset(sql, 'q', sizeof sql);
+    {
+        int len = snprintf(sql, sizeof sql, "INSERT INTO \"d\" (\"");
+        memset(sql + len, 'q', 8900u - (size_t)len);
+        memcpy(sql + 8900, "\", \"s\");", 9);
+    }
+    TEST_ASSERT_TRUE(cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err) != CDB_OK);
+    TEST_ASSERT_EQUAL_INT(rows, query_rows(c, "SELECT summary FROM Scan(\"d\")", NULL, 0));
+    close_c(c);
+}
+
+/* A summary is optional, but one that can't be stored is an error: it must not
+ * leave the row with the summary of the statement before it. */
+static void test_exec_bad_optional_literal(void)
+{
+    static const char *const bad = "INSERT INTO \"d\" (\"{}\", \"first\"); "
+                                   "INSERT INTO \"d\" (\"{}\", \"bad\xff\");";
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_exec(c, "CREATE STORE \"d\" MODEL document;", 32, NULL, 0, &err));
+    TEST_ASSERT_TRUE(cdb_conn_exec(c, bad, strlen(bad), NULL, 0, &err) != CDB_OK);
+    TEST_ASSERT_EQUAL_INT(0, query_rows(c, "SELECT summary FROM Scan(\"d\")", NULL, 0));
+    close_c(c);
+}
+
 /* ---- fail-closed: typed table-create validation ---- */
 static void test_create_table_failclosed(void)
 {
@@ -479,6 +564,8 @@ int main(void)
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
     RUN_TEST(test_exec_failclosed);
+    RUN_TEST(test_exec_long_statements);
+    RUN_TEST(test_exec_bad_optional_literal);
     RUN_TEST(test_create_table_failclosed);
     RUN_TEST(test_create_vector_failclosed);
     RUN_TEST(test_create_in_tx_rejected);

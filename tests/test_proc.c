@@ -4,7 +4,9 @@
 #include "unity.h"
 #include "cdb_proc.h"
 #include "cdb_query.h"
+#include "cdb_varint.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 void setUp(void) {}
@@ -195,6 +197,119 @@ static void test_proc_savepoint_needs_transaction(void)
     TEST_ASSERT_EQUAL_INT(CDB_E_STATE, cdb_proc_exec(&vm, bc, cdb_proc_writer_len(&pw), &ret));
 }
 
+static cdb_status write_nop(cdb_proc_writer *w)
+{
+    /* No emitter for it, and none is one byte but halt: write a halt, then
+     * turn it into a no-op. */
+    cdb_status s = cdb_proc_write_halt(w);
+    if (s == CDB_OK)
+        w->buf[w->len - 1u] = CDB_BC_NOP;
+    return s;
+}
+
+/* The body length is a varint: it must be right at every size, in particular
+ * where it grows from one byte to two (128) and from two to three (16384), and
+ * every byte of the body must survive the move that makes room for it. */
+static void test_proc_body_length_grows(void)
+{
+    static uint8_t bc[20000];
+    static const size_t nops[] = {0,   120, 122, 123,  124,   125,   126,   127,   128,   250,
+                                  252, 253, 300, 1000, 16375, 16379, 16380, 16381, 16382, 17000};
+    size_t k, i;
+
+    for (k = 0; k < sizeof nops / sizeof nops[0]; k++) {
+        uint8_t lit[16];
+        size_t lit_len = make_int_literal(lit, sizeof lit, 42), len, vlen = 0;
+        uint64_t body = 0;
+        cdb_proc_writer w;
+        cdb_proc_vm vm;
+        cdb_value ret;
+
+        cdb_proc_writer_init(&w, bc, sizeof bc, 4, 0);
+        for (i = 0; i < nops[k]; i++) { /* one byte at a time, so no size is skipped */
+            TEST_ASSERT_EQUAL_INT(CDB_OK, write_nop(&w));
+        }
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_write_load_const(&w, 1, lit, lit_len));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_write_return(&w, 1));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_writer_finish(&w));
+        len = cdb_proc_writer_len(&w);
+
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_varint_decode(bc + CDB_PROC_HEADER_SIZE,
+                                                        len - CDB_PROC_HEADER_SIZE, &body, &vlen));
+        TEST_ASSERT_EQUAL_UINT64(len - CDB_PROC_HEADER_SIZE - vlen, body);
+
+        cdb_proc_vm_init(&vm, NULL, CDB_ORDER_LITTLE, NULL, 0, 100000);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_exec(&vm, bc, len, &ret));
+        TEST_ASSERT_EQUAL_INT(1, vm.has_returned);
+        TEST_ASSERT_EQUAL_INT64(42, ret.as.i64);
+    }
+}
+
+/* A body the writer has to move, in a buffer with no room for the longer
+ * length: an error, not a program with a wrong length. */
+static void test_proc_body_length_no_room(void)
+{
+    uint8_t bc[CDB_PROC_HEADER_SIZE + 1 + 128];
+    cdb_proc_writer w;
+    unsigned i;
+
+    cdb_proc_writer_init(&w, bc, sizeof bc, 4, 0);
+    for (i = 0; i < 128; i++)
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_write_halt(&w));
+    TEST_ASSERT_EQUAL_INT(CDB_E_BUFFER_TOO_SMALL, cdb_proc_writer_finish(&w));
+}
+
+/* A buffer too small for even the program's header: an error, with nothing read
+ * or written outside it (the sanitizers watch the heap block's ends). */
+static void test_proc_writer_tiny_buffer(void)
+{
+    size_t cap;
+    for (cap = 1; cap < 12; cap++) {
+        uint8_t *buf = malloc(cap);
+        cdb_proc_writer w;
+        TEST_ASSERT_NOT_NULL(buf);
+        cdb_proc_writer_init(&w, buf, cap, 1, 0);
+        (void)cdb_proc_write_halt(&w);
+        if (cap < 9)
+            TEST_ASSERT_EQUAL_INT(CDB_E_BUFFER_TOO_SMALL, cdb_proc_writer_finish(&w));
+        else
+            (void)cdb_proc_writer_finish(&w);
+        free(buf);
+    }
+}
+
+/* A program whose stated length is not the bytes supplied never runs: a short
+ * one would drop statements and still return CDB_OK. */
+static void test_proc_length_mismatch_rejected(void)
+{
+    uint8_t bc[32];
+    cdb_proc_writer w;
+    cdb_proc_vm vm;
+    cdb_value ret;
+    size_t len;
+
+    cdb_proc_writer_init(&w, bc, sizeof bc, 4, 0);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_write_halt(&w));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_write_halt(&w));
+    len = cdb_proc_writer_len(&w);
+    cdb_proc_vm_init(&vm, NULL, CDB_ORDER_LITTLE, NULL, 0, 100);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_exec(&vm, bc, len, &ret));
+    TEST_ASSERT_EQUAL_INT(CDB_E_TRUNCATED, cdb_proc_exec(&vm, bc, len - 1u, &ret));
+    bc[CDB_PROC_HEADER_SIZE] = 1;
+    TEST_ASSERT_EQUAL_INT(CDB_E_MALFORMED, cdb_proc_exec(&vm, bc, len, &ret));
+}
+
+static void test_proc_vm_accessors(void)
+{
+    cdb_proc_vm vm;
+    cdb_proc_vm_init(&vm, NULL, CDB_ORDER_LITTLE, NULL, 0, 100);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_proc_vm_last_mutation_error(&vm));
+    vm.last_mut_err = CDB_E_EXISTS;
+    TEST_ASSERT_EQUAL_INT(CDB_E_EXISTS, cdb_proc_vm_last_mutation_error(&vm));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_proc_vm_last_mutation_error(NULL));
+    TEST_ASSERT_EQUAL_size_t(sizeof(cdb_proc_vm), cdb_proc_vm_size());
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -205,5 +320,10 @@ int main(void)
     RUN_TEST(test_proc_instruction_budget);
     RUN_TEST(test_proc_open_cursor_and_next);
     RUN_TEST(test_proc_savepoint_needs_transaction);
+    RUN_TEST(test_proc_body_length_grows);
+    RUN_TEST(test_proc_body_length_no_room);
+    RUN_TEST(test_proc_writer_tiny_buffer);
+    RUN_TEST(test_proc_length_mismatch_rejected);
+    RUN_TEST(test_proc_vm_accessors);
     return UNITY_END();
 }

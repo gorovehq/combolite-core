@@ -2783,6 +2783,44 @@ static int proc_is_ident_or_kw(cdb_token_kind k)
     return k == CDB_TOK_IDENT || (k >= CDB_TOK_KW_QUERY && k <= CDB_TOK_KW_FIELD);
 }
 
+/* Loads a string literal of any length. The free end of the bytecode buffer is
+ * the working memory, as the core has no other of the right size: the text is
+ * unescaped at its very end and encoded just above the program, clear of the
+ * bytes the load itself adds (opcode, register, length). A literal that does not fit is an error,
+ * never a shortened string, and the error stays in the writer: callers of optional operands do not
+ * look at the status, and their register would keep its previous value. */
+static cdb_status write_string_const(proc_compiler *pc, cdb_proc_writer *pw, uint8_t dst_reg,
+                                     const cdb_token *tok)
+{
+    enum { GAP = 32 };
+    size_t raw = (size_t)tok->len + 1u; /* unescaping never lengthens; 1 for its NUL */
+    size_t avail, text_len = 0, enc_len;
+    uint8_t *enc, *text;
+    cdb_status s;
+
+    if (pw->error != CDB_OK)
+        return pw->error;
+    avail = pw->cap - pw->len;
+    if (avail < GAP || avail - GAP < raw) {
+        proc_set_err(pc, "Statement too long");
+        return (pw->error = CDB_E_BUFFER_TOO_SMALL);
+    }
+    enc = pw->buf + pw->len + GAP;
+    text = pw->buf + pw->cap - raw;
+    if ((s = cdb_token_unescape_string(tok, (char *)text, raw, &text_len)) != CDB_OK)
+        return (pw->error = s);
+    if (!cdb_value_utf8_valid(text, text_len)) {
+        proc_set_err(pc, "String literal is not valid UTF-8");
+        return (pw->error = CDB_E_INVALID_ARG);
+    }
+    enc_len = encode_string_val((const char *)text, text_len, enc, (size_t)(text - enc));
+    if (enc_len == 0) {
+        proc_set_err(pc, "Statement too long");
+        return (pw->error = CDB_E_BUFFER_TOO_SMALL);
+    }
+    return cdb_proc_write_load_const(pw, dst_reg, enc, enc_len);
+}
+
 static cdb_status proc_parse_val_to_reg(proc_compiler *pc, cdb_proc_writer *pw, uint8_t dst_reg)
 {
     cdb_token tok;
@@ -2809,12 +2847,7 @@ static cdb_status proc_parse_val_to_reg(proc_compiler *pc, cdb_proc_writer *pw, 
     }
     if (tok.kind == CDB_TOK_STRING) {
         cdb_lexer_next(&pc->lex, &tok);
-        char sbuf[512];
-        size_t slen = 0;
-        cdb_token_unescape_string(&tok, sbuf, sizeof(sbuf), &slen);
-        uint8_t enc[512];
-        size_t elen = encode_string_val(sbuf, slen, enc, sizeof(enc));
-        return cdb_proc_write_load_const(pw, dst_reg, enc, elen);
+        return write_string_const(pc, pw, dst_reg, &tok);
     }
     if (tok.kind == CDB_TOK_KW_TRUE || tok.kind == CDB_TOK_KW_FALSE) {
         cdb_lexer_next(&pc->lex, &tok);

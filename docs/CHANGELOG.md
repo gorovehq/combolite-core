@@ -265,6 +265,12 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Fixed
 
+- **CMBQL statements take long text (`fix_facade-long-statements`).** A string literal over 509 bytes,
+  or a document body over about 490, made the statement fail while it ran, after the statements before
+  it in the same call were written. A literal may now be as long as the statement limit allows, and a
+  body up to 8 KiB; a literal that can't be stored is refused before anything runs. `cdb_proc_exec`
+  refuses a program whose stated length is not the bytes supplied. New:
+  `cdb_proc_vm_last_mutation_error`, `cdb_proc_vm_size`.
 - **Widening an indexed column to DECIMAL is refused (fail-closed).** Making
   DECIMAL indexable (above) would otherwise have let an indexed `INT` column be
   widened to `DECIMAL` even though `INT` and `DECIMAL` index keys are encoded
