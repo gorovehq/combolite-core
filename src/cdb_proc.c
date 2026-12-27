@@ -2026,10 +2026,7 @@ cdb_status cdb_proc_write_return(cdb_proc_writer *w, uint8_t src)
 {
     w_b(w, CDB_BC_RETURN);
     w_b(w, src);
-    /* Update body length at offset 8 (single byte if len < 128) */
-    if (w->buf != NULL && w->len > 9) {
-        w->buf[8] = (uint8_t)(w->len - 9);
-    }
+    update_len(w);
     return w->error;
 }
 
@@ -2066,6 +2063,34 @@ cdb_status cdb_proc_write_release_sp(cdb_proc_writer *w, uint8_t sp_id)
 
 cdb_status cdb_proc_writer_finish(cdb_proc_writer *w)
 {
-    update_len(w);
-    return w->error;
+    uint8_t enc[10];
+    size_t vlen, body_len;
+
+    if (w == NULL)
+        return CDB_E_INVALID_ARG;
+    if (w->error != CDB_OK)
+        return w->error;
+    if (w->buf == NULL || w->len < CDB_PROC_HEADER_SIZE + 1u)
+        return (w->error = CDB_E_MALFORMED);
+
+    /* The body sits right after the 1-byte length slot reserved at init
+     * (offset CDB_PROC_HEADER_SIZE). update_len keeps that single byte current
+     * while the body stays under 128 bytes, but the body-length field is a
+     * varint (exec decodes it as one), so a larger body needs a multi-byte
+     * varint. Grow the slot from 1 to vlen bytes by shifting the body right,
+     * then write the real varint. A uniform shift leaves every relative jump
+     * offset unchanged, so the program stays valid. Call exactly once (the
+     * compiler does, after cdb_proc_write_halt). */
+    body_len = w->len - (CDB_PROC_HEADER_SIZE + 1u);
+    vlen = cdb_varint_encode((uint64_t)body_len, enc);
+    if (vlen <= 1u) {
+        w->buf[CDB_PROC_HEADER_SIZE] = enc[0];
+        return CDB_OK;
+    }
+    if (w->len + (vlen - 1u) > w->cap)
+        return (w->error = CDB_E_BUFFER_TOO_SMALL);
+    memmove(w->buf + CDB_PROC_HEADER_SIZE + vlen, w->buf + CDB_PROC_HEADER_SIZE + 1u, body_len);
+    memcpy(w->buf + CDB_PROC_HEADER_SIZE, enc, vlen);
+    w->len += (vlen - 1u);
+    return CDB_OK;
 }
