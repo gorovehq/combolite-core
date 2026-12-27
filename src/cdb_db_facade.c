@@ -798,6 +798,15 @@ cdb_status cdb_conn_exec(cdb_conn *c, const char *cmbql, size_t len, const cdb_v
     cdb_proc_vm_init(vm, &c->db, CDB_ORDER_LITTLE, params, (uint8_t)n_params,
                      CDB_FACADE_PROC_BUDGET);
     st = cdb_proc_exec(vm, bc, bc_len, &ret);
+    /* A mutation's logical failure (an unknown column, a duplicate, a schema
+     * violation) is surfaced in-band: the VM rolls it back, leaves the status in
+     * the mutation's register and continues, so proc_exec returns CDB_OK (see
+     * proc_mutation). A bare statement never RETURNs that register, so fail
+     * closed off the VM's recorded last-mutation error instead. */
+    if (st == CDB_OK && vm->last_mut_err != CDB_OK) {
+        st = vm->last_mut_err;
+    }
+    (void)ret;
 
     free(vm);
     free(bc);

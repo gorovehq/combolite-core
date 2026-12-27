@@ -4313,6 +4313,103 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         } else {
             if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
                 return CDB_E_INVALID_ARG;
+            /* ADR-0040 / #166: typed col-list / VALUES form for a table:
+             *   INSERT INTO TABLE <store> (col, ...) VALUES (val, ...)
+             * Each column name becomes a string constant; the proc VM resolves
+             * it to the store's field-id at run time (CDB_MUT_TABLE_INSERT_COLS). */
+            if (mut_op == CDB_MUT_TABLE_INSERT && proc_match(pc, CDB_TOK_LPAREN, NULL)) {
+                uint8_t cols_args[1u + 2u * CDB_PROC_MAX_INSERT_COLS];
+                uint8_t ncols = 0u;
+                uint8_t nvals = 0u;
+                cdb_token pk;
+                /* Disambiguate the typed col-list form from the legacy
+                 * "(row-string[, summary])" form by the first token after '(':
+                 * an identifier opens a column list, anything else is a row value. */
+                if (cdb_lexer_peek(&pc->lex, &pk) != CDB_OK || pk.kind != CDB_TOK_IDENT) {
+                    if (proc_require_val(pc, pw, r_data, "Expected row/document") != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
+                        proc_parse_val_to_reg(pc, pw, r_sum);
+                        argc = 3;
+                    }
+                    if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    m_args[0] = r_store;
+                    m_args[1] = r_data;
+                    m_args[2] = r_sum;
+                    cdb_proc_write_call_mutation_ex(pw, out_reg, mut_op, argc, m_args);
+                    pc->next_reg = base_reg;
+                    return CDB_OK;
+                }
+                /* Reclaim the unused r_data/r_sum temps for the name/value regs. */
+                pc->next_reg = (uint8_t)(r_store + 1u);
+                cols_args[0] = r_store;
+                for (;;) {
+                    cdb_token ntok;
+                    uint8_t enc[256];
+                    size_t elen;
+                    uint8_t r_name;
+                    if (ncols >= CDB_PROC_MAX_INSERT_COLS) {
+                        proc_set_err(pc, "Too many columns in INSERT");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    if (proc_expect(pc, CDB_TOK_IDENT, "Expected column name", &ntok) != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    elen = encode_string_val(ntok.start, (size_t)ntok.len, enc, sizeof(enc));
+                    if (elen == 0u) {
+                        proc_set_err(pc, "Column name too long");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    if (pc->next_reg >= CDB_PROC_MAX_REGISTERS) {
+                        proc_set_err(pc, "INSERT exceeds register budget");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    r_name = proc_alloc_temp_reg(pc);
+                    cdb_proc_write_load_const(pw, r_name, enc, elen);
+                    cols_args[1u + 2u * ncols] = r_name;
+                    ncols++;
+                    if (proc_match(pc, CDB_TOK_COMMA, NULL))
+                        continue;
+                    break;
+                }
+                if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+                if (!proc_match_str(pc, "VALUES")) {
+                    proc_set_err(pc, "Expected VALUES");
+                    return CDB_E_INVALID_ARG;
+                }
+                if (proc_expect(pc, CDB_TOK_LPAREN, "Expected '('", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+                for (;;) {
+                    uint8_t r_val;
+                    if (nvals >= ncols) {
+                        proc_set_err(pc, "VALUES count exceeds columns");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    if (pc->next_reg >= CDB_PROC_MAX_REGISTERS) {
+                        proc_set_err(pc, "INSERT exceeds register budget");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    r_val = proc_alloc_temp_reg(pc);
+                    if (proc_require_val(pc, pw, r_val, "Expected value") != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    cols_args[2u + 2u * nvals] = r_val;
+                    nvals++;
+                    if (proc_match(pc, CDB_TOK_COMMA, NULL))
+                        continue;
+                    break;
+                }
+                if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+                if (nvals != ncols) {
+                    proc_set_err(pc, "VALUES count does not match columns");
+                    return CDB_E_INVALID_ARG;
+                }
+                cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_TABLE_INSERT_COLS,
+                                                (uint8_t)(1u + 2u * ncols), cols_args);
+                pc->next_reg = base_reg;
+                return CDB_OK;
+            }
             proc_match_str(pc, "VALUES");
             if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
                 if (proc_require_val(pc, pw, r_data, "Expected row/document") != CDB_OK)

@@ -32,6 +32,7 @@ void cdb_proc_vm_init(cdb_proc_vm *vm, cdb_db *db, cdb_byte_order order, const c
         cdb_eval_make_null(&vm->regs[i]);
     }
     cdb_eval_make_null(&vm->ret_val);
+    vm->last_mut_err = CDB_OK;
 }
 
 /* Helper to convert cdb_value to double */
@@ -281,6 +282,7 @@ static int mut_needs_tx(uint8_t op)
     case CDB_MUT_DOC_PATCH:
     case CDB_MUT_DOC_DELETE:
     case CDB_MUT_TABLE_INSERT:
+    case CDB_MUT_TABLE_INSERT_COLS:
     case CDB_MUT_TABLE_UPDATE:
     case CDB_MUT_TABLE_DELETE:
     case CDB_MUT_LINK_ADD:
@@ -438,6 +440,92 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (st == CDB_OK && out_val) {
             cdb_eval_make_int(out_val, (int64_t)entry);
         }
+        break;
+    }
+
+    case CDB_MUT_TABLE_INSERT_COLS: {
+        /* ADR-0040 / #166: typed-table INSERT t (col, ...) VALUES (val, ...).
+         * Args: [store, name0, val0, name1, val1, ...] -> argc = 1 + 2*ncols.
+         * Resolve each column name to its existing field-id, sort by field-id
+         * (canonical encoding needs strictly increasing field-ids), build the
+         * row object, and insert via the ordinary table write path. */
+        uint64_t store = 0, entry = 0;
+        uint8_t ncols, i, j;
+        struct {
+            uint64_t fid;
+            uint8_t vreg;
+        } cols[CDB_PROC_MAX_INSERT_COLS];
+        uint8_t row_buf[8192];
+        cdb_value_writer vw;
+
+        if (argc < 1u || (((unsigned)argc - 1u) & 1u) != 0u) {
+            st = CDB_E_INVALID_ARG;
+            break;
+        }
+        ncols = (uint8_t)(((unsigned)argc - 1u) / 2u);
+        if (ncols == 0u || ncols > CDB_PROC_MAX_INSERT_COLS) {
+            st = CDB_E_INVALID_ARG;
+            break;
+        }
+        st = resolve_store_id(vm->db, &vm->regs[args[0]], &store);
+        if (st != CDB_OK)
+            break;
+        /* Resolve each column name to its EXISTING field-id. cdb_table_column_id
+         * returns CDB_E_NOT_FOUND for an unknown column (fail-closed) and never
+         * auto-creates a phantom field, unlike cdb_catalog_field_id. */
+        for (i = 0u; i < ncols; i++) {
+            const char *nm = NULL;
+            size_t nlen = 0u;
+            reg_get_str(&vm->regs[args[1u + 2u * (unsigned)i]], &nm, &nlen);
+            st = cdb_table_column_id(vm->db, store, nm, nlen, &cols[i].fid);
+            if (st != CDB_OK)
+                break;
+            cols[i].vreg = args[2u + 2u * (unsigned)i];
+        }
+        if (st != CDB_OK)
+            break;
+        /* Insertion sort by field-id (ncols small + bounded). */
+        for (i = 1u; i < ncols; i++) {
+            uint64_t kf = cols[i].fid;
+            uint8_t kv = cols[i].vreg;
+            j = i;
+            while (j > 0u && cols[j - 1u].fid > kf) {
+                cols[j] = cols[j - 1u];
+                j--;
+            }
+            cols[j].fid = kf;
+            cols[j].vreg = kv;
+        }
+        for (i = 1u; i < ncols; i++) {
+            if (cols[i].fid == cols[i - 1u].fid) {
+                st = CDB_E_INVALID_ARG; /* duplicate column */
+                break;
+            }
+        }
+        if (st != CDB_OK)
+            break;
+        cdb_value_writer_init(&vw, row_buf, sizeof(row_buf), vm->order, CDB_DECIMAL_COMPACT);
+        st = cdb_value_begin_object(&vw);
+        for (i = 0u; i < ncols && st == CDB_OK; i++) {
+            const cdb_value *vv = &vm->regs[cols[i].vreg];
+            st = cdb_value_field(&vw, cols[i].fid);
+            if (st != CDB_OK)
+                break;
+            if (vv->start != NULL && vv->encoded_len > 0u) {
+                st = cdb_value_write_encoded(&vw, vv->start, vv->encoded_len);
+            } else {
+                /* v1 (ADR-0040): only literal / bound-param values carry their
+                 * encoded bytes; a computed value fails closed. */
+                st = CDB_E_UNSUPPORTED;
+            }
+        }
+        if (st == CDB_OK)
+            st = cdb_value_end_object(&vw);
+        if (st != CDB_OK)
+            break;
+        st = cdb_table_insert(vm->db, store, row_buf, cdb_value_writer_len(&vw), &entry);
+        if (st == CDB_OK && out_val)
+            cdb_eval_make_int(out_val, (int64_t)entry);
         break;
     }
 
@@ -1220,6 +1308,7 @@ static cdb_status proc_mutation(cdb_proc_vm *vm, uint8_t op, uint8_t argc, const
         if (rs != CDB_OK)
             return rs;
     }
+    vm->last_mut_err = st;
     cdb_eval_make_int(dst, (int64_t)st);
     return CDB_OK;
 }
