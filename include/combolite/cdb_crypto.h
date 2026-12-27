@@ -76,13 +76,27 @@ typedef cdb_status (*cdb_key_provider_fn)(const char *uri, uint8_t key_out[CDB_C
 /* Asymmetric key identity (spec 12.5): 33-byte compressed public key, 32-byte secret key. */
 #define CDB_IDENTITY_PUBKEY_SIZE 33u
 #define CDB_IDENTITY_SECKEY_SIZE 32u
-#define CDB_SIGNATURE_SIZE 64u
+#define CDB_SIGNATURE_SIZE 64u /* raw ECDSA P-256 r||s (the alg==1 signature body) */
+
+/* Signature-algorithm agility (spec 12.5, ADR-0020). Persisted signatures are
+ * self-describing: a one-byte algorithm tag precedes the signature body, so a
+ * primitive can be swapped (e.g. a post-quantum ML-DSA or hybrid scheme) without
+ * reflowing the on-disk format. Today only ECDSA P-256 is defined; 2+ are
+ * reserved for a hybrid classical+PQ scheme. Tags are a lowercase enum like the
+ * AEAD identifiers above. */
+typedef uint8_t cdb_sig_alg;
+#define CDB_SIG_ALG_ECDSA_P256_SHA256 1u /* r||s, 64-byte body */
+#define CDB_SIG_TAG_SIZE 1u
+/* Largest tagged signature blob over all defined algorithms (tag + body). A new
+ * algorithm with a larger body raises this; callers size trailers by it. */
+#define CDB_SIG_MAX_SIZE (CDB_SIG_TAG_SIZE + CDB_SIGNATURE_SIZE)
 
 typedef struct cdb_identity {
     uint8_t public_key[CDB_IDENTITY_PUBKEY_SIZE];
     uint8_t secret_key[CDB_IDENTITY_SECKEY_SIZE]; /* zeroed if public-only */
     uint64_t principal_id;
     uint32_t tenant_id;
+    cdb_sig_alg sig_alg; /* signature algorithm this identity's key is for */
 } cdb_identity;
 
 /* Securely zeroes memory (spec 12.6). */
@@ -184,19 +198,32 @@ cdb_status cdb_crypto_resolve_key(const char *uri, int is_production,
  * standalone callers; engine code that holds a cdb_env MUST use the _env forms
  * so key generation and the signature's blinding randomness flow through
  * env->ops->random (fail-closed, no hardcoded entropy). Verification needs no
- * randomness, so it has a single form. */
+ * randomness, so it has a single form.
+ *
+ * Signatures are produced and consumed as self-describing tagged blobs
+ * (spec 12.5, ADR-0020): sign writes [sig_alg:1][body] into a CDB_SIG_MAX_SIZE
+ * buffer and reports the length in *out_sig_len; verify reads the tag from the
+ * blob, validates the body length, and dispatches. An unknown tag or a
+ * length that disagrees with the tag fails closed. */
 cdb_status cdb_identity_generate(cdb_identity *out_id, uint64_t principal_id, uint32_t tenant_id);
 
 cdb_status cdb_identity_generate_env(const struct cdb_env *env, cdb_identity *out_id,
                                      uint64_t principal_id, uint32_t tenant_id);
 
 cdb_status cdb_identity_sign(const cdb_identity *id, const void *msg, size_t msg_len,
-                             uint8_t sig[CDB_SIGNATURE_SIZE]);
+                             uint8_t out_sig[CDB_SIG_MAX_SIZE], size_t *out_sig_len);
 
 cdb_status cdb_identity_sign_env(const struct cdb_env *env, const cdb_identity *id, const void *msg,
-                                 size_t msg_len, uint8_t sig[CDB_SIGNATURE_SIZE]);
+                                 size_t msg_len, uint8_t out_sig[CDB_SIG_MAX_SIZE],
+                                 size_t *out_sig_len);
 
 cdb_status cdb_identity_verify(const uint8_t public_key[CDB_IDENTITY_PUBKEY_SIZE], const void *msg,
-                               size_t msg_len, const uint8_t sig[CDB_SIGNATURE_SIZE]);
+                               size_t msg_len, const uint8_t *sig, size_t sig_len);
+
+/* Size in bytes of a tagged signature blob (tag + body) for the given algorithm,
+ * or 0 if the algorithm is unknown. Lets a format whose signature length is not
+ * stored (e.g. the document trailer) reserve and carve the right number of
+ * bytes agnostically (spec 12.5, ADR-0020). */
+size_t cdb_sig_blob_size(cdb_sig_alg alg);
 
 #endif
