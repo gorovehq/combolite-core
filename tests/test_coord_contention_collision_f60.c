@@ -289,6 +289,75 @@ static void test_bounded_wait_cap_not_weakened(void)
     TEST_ASSERT_TRUE(cdb_tx_collision_wait_bound_ns(CDB_COORD_ESTIMATE_UNKNOWN) <= cap);
 }
 
+/* A peer that closes without the baton leaves its commits in its journal (spec
+ * 5.9.1). The process that stays, now alone, must still collide with them: its
+ * view lacks them, and its write would silently replace them. */
+static void test_closed_peers_pending_commit_collides(void)
+{
+    open_two();
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_reconcile(&p1.db)); /* p1 has the baton, so p2 can't merge */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, commit_one(&p2, 1, 5, "theirs"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p2.db));
+    cdb_faultenv_advance(&fe, 2 * (int64_t)SEC);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_tick(&p1.db));
+    TEST_ASSERT_EQUAL_UINT(0, p1.db.coord.live_others);
+    TEST_ASSERT_TRUE_MESSAGE(p1.db.coord.journals_others > 0, "the closed peer left a journal");
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_E_COLLISION, commit_one(&p1, 1, 5, "mine"),
+                                  "a closed peer's unmerged commit must not be overwritten");
+    /* The rejection merged that journal: the retry has seen the write. */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, commit_one(&p1, 1, 5, "mine"), "the retry goes on");
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
+}
+
+/* The same peer's commit doesn't stop a write to anything else. */
+static void test_closed_peers_pending_commit_lets_others_on(void)
+{
+    open_two();
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&p1.db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, commit_one(&p2, 1, 5, "theirs"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p2.db));
+    cdb_faultenv_advance(&fe, 2 * (int64_t)SEC);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_tick(&p1.db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, commit_one(&p1, 1, 6, "x"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
+}
+
+/* The end of p2's journal before it commits; 0 when p1 has been closed. */
+static uint64_t p2_before_prepare;
+
+static void close_p1_in_settle(void *arg)
+{
+    (void)arg;
+    /* Past that end, p2 has written its prepare record: it is settling. */
+    if (p2_before_prepare != 0 && p2.db.journal.end > p2_before_prepare) {
+        p2_before_prepare = 0;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
+    }
+}
+
+/* The peer, holding the baton, closes while p2 settles: after p2 looked at the
+ * archive, before it scans the journals. Closing merges the peer's journal and
+ * removes it, so only a second look at the archive finds the overlap. */
+static void test_close_during_settle_collides(void)
+{
+    cdb_status s;
+    open_two();
+    TEST_ASSERT_TRUE(cdb_coord_baton_held(&p1.db.coord));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&p2.db, CDB_DURABILITY_FULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&p2.db, 1, 5, CDB_OP_REPLACE, "b", 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, commit_one(&p1, 1, 5, "a"));
+    p2_before_prepare = p2.db.journal.end;
+    cdb_faultenv_on_sleep(&fe, close_p1_in_settle, NULL);
+    s = cdb_tx_commit(&p2.db);
+    cdb_faultenv_on_sleep(&fe, tick_both, NULL);
+    TEST_ASSERT_TRUE_MESSAGE(p2_before_prepare == 0, "the peer closed during the settle interval");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_E_COLLISION, s,
+                                  "an overlap merged away during the commit must still collide");
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p2.db));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -296,6 +365,9 @@ int main(void)
     RUN_TEST(test_overlapping_writers_collide);
     RUN_TEST(test_reconciled_overlap_straddle_rejected);
     RUN_TEST(test_disjoint_straddle_now_commits_b1_fixed);
+    RUN_TEST(test_closed_peers_pending_commit_collides);
+    RUN_TEST(test_closed_peers_pending_commit_lets_others_on);
+    RUN_TEST(test_close_during_settle_collides);
     RUN_TEST(test_bounded_wait_cap_not_weakened);
     return UNITY_END();
 }

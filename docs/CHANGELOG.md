@@ -347,6 +347,11 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   (ASan + UBSan). (The per-zone allocator and the per-store page-size API are slices C2
   and C3.)
 
+- **Lost commits, and databases that could not be opened again, when processes open, close and merge at
+  the same time (`fix_coord-lost-commits`).** A dead slot is merged under its lock; a live journal is
+  read from one open file; only the last process to close removes its journal; recovery keeps joiners
+  out; a lock on a removed file is never accepted; a process alone checks its commits against journals
+  left behind (spec 5.9.4, 5.9.5, 14.4.7).
 - **Large values can be stored in contiguous multi-page extents (#65/#67; ADR-0007
   slice B).** An overflow / large value was stored as a chain of single pages, each
   carrying a next-page pointer. The pager now grants a contiguous run of pages

@@ -98,7 +98,9 @@ typedef struct cdb_env_ops {
      * never waits: CDB_E_BUSY when another holder prevents the lock. The
      * lock belongs to the handle: two handles conflict even within one
      * process, closing other handles to the file leaves it held, and the
-     * system releases it when the process ends, however it ends. */
+     * system releases it when the process ends, however it ends. The file
+     * may be removed while others open it, so lock_open must return a lock
+     * on the file that path names once it is held, never on a removed one. */
     cdb_status (*lock_open)(void *ctx, const char *path, int exclusive, cdb_lock **out);
     void (*lock_close)(void *ctx, cdb_lock *l);
     /* Optional: takes m without waiting. CDB_OK when this thread now holds

@@ -944,7 +944,7 @@ static void test_two_processes_share_and_merge(void)
      * closes too. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
     TEST_ASSERT_TRUE(file_exists(DIR "/db.cdbwork"));
-    TEST_ASSERT_FALSE(file_exists(DIR "/db.cdbwork/main.0.cdb"));
+    TEST_ASSERT_TRUE(file_exists(DIR "/db.cdbwork/main.0.cdb")); /* p2 clears it (5.9.5) */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p2.db));
     TEST_ASSERT_FALSE(file_exists(DIR "/db.cdbwork"));
     cdb_faultenv_on_sleep(&fe, NULL, NULL);
