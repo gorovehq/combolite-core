@@ -102,8 +102,8 @@ cdb_status cdb_dedup_compute_hash(cdb_db *db, uint64_t domain_id, const void *da
     return s;
 }
 
-cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len,
-                                    char *out, size_t out_cap, size_t *out_len)
+cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len, char *out, size_t out_cap,
+                                    size_t *out_len)
 {
     size_t r = 0;
     size_t w = 0;
@@ -116,8 +116,9 @@ cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len,
         return CDB_E_INVALID_ARG;
 
     /* Skip leading whitespace */
-    while (r < in_len && ((unsigned char)in[r] == ' ' || (unsigned char)in[r] == '\t' ||
-                          (unsigned char)in[r] == '\r' || (unsigned char)in[r] == '\n'))
+    while (r < in_len
+           && ((unsigned char)in[r] == ' ' || (unsigned char)in[r] == '\t'
+               || (unsigned char)in[r] == '\r' || (unsigned char)in[r] == '\n'))
         r++;
 
     while (r < in_len) {
@@ -167,8 +168,8 @@ cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len,
     return CDB_OK;
 }
 
-cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len,
-                                    size_t *cursor, size_t *chunk_start, size_t *chunk_len)
+cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len, size_t *cursor,
+                                    size_t *chunk_start, size_t *chunk_len)
 {
     size_t pos;
     size_t p_start, p_end;
@@ -181,8 +182,9 @@ cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len,
     pos = *cursor;
 
     /* Skip leading whitespace before paragraph */
-    while (pos < text_len && ((unsigned char)text[pos] == ' ' || (unsigned char)text[pos] == '\t' ||
-                              (unsigned char)text[pos] == '\r' || (unsigned char)text[pos] == '\n'))
+    while (pos < text_len
+           && ((unsigned char)text[pos] == ' ' || (unsigned char)text[pos] == '\t'
+               || (unsigned char)text[pos] == '\r' || (unsigned char)text[pos] == '\n'))
         pos++;
 
     if (pos >= text_len) {
@@ -213,16 +215,18 @@ cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len,
     p_end = pos;
 
     /* Trim trailing whitespace from paragraph end */
-    while (p_end > p_start && ((unsigned char)text[p_end - 1] == ' ' || (unsigned char)text[p_end - 1] == '\t' ||
-                               (unsigned char)text[p_end - 1] == '\r' || (unsigned char)text[p_end - 1] == '\n'))
+    while (p_end > p_start
+           && ((unsigned char)text[p_end - 1] == ' ' || (unsigned char)text[p_end - 1] == '\t'
+               || (unsigned char)text[p_end - 1] == '\r' || (unsigned char)text[p_end - 1] == '\n'))
         p_end--;
 
     *chunk_start = p_start;
     *chunk_len = p_end - p_start;
 
     /* Advance cursor past the paragraph boundary */
-    while (pos < text_len && ((unsigned char)text[pos] == ' ' || (unsigned char)text[pos] == '\t' ||
-                              (unsigned char)text[pos] == '\r' || (unsigned char)text[pos] == '\n')) {
+    while (pos < text_len
+           && ((unsigned char)text[pos] == ' ' || (unsigned char)text[pos] == '\t'
+               || (unsigned char)text[pos] == '\r' || (unsigned char)text[pos] == '\n')) {
         if (text[pos] == '\n') {
             pos++;
             if (pos < text_len && text[pos] == '\r')
@@ -237,11 +241,9 @@ cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len,
     return CDB_OK;
 }
 
-cdb_status cdb_dedup_compute_hash_normalized(cdb_db *db, uint64_t domain_id,
-                                             const char *text, size_t len,
-                                             char *scratch, size_t scratch_cap,
-                                             size_t min_bytes,
-                                             uint8_t out_hash[CDB_DEDUP_KEY_LEN],
+cdb_status cdb_dedup_compute_hash_normalized(cdb_db *db, uint64_t domain_id, const char *text,
+                                             size_t len, char *scratch, size_t scratch_cap,
+                                             size_t min_bytes, uint8_t out_hash[CDB_DEDUP_KEY_LEN],
                                              size_t *out_norm_len, int *skipped)
 {
     cdb_status s;
@@ -490,8 +492,8 @@ cdb_status cdb_dedup_query_events(cdb_db *db, int64_t from_ts, int64_t to_ts,
  * live links" keeps it: a closed enclave cannot be read, so it says yes. */
 static cdb_status is_referenced(cdb_db *db, uint64_t type, const uint8_t *val, int *yes)
 {
-    cdb_ref target = cdb_ref_entry(cdb_load_u64(val, CDB_ORDER_BIG),
-                                   cdb_load_u64(val + 8, CDB_ORDER_BIG));
+    cdb_ref target =
+        cdb_ref_entry(cdb_load_u64(val, CDB_ORDER_BIG), cdb_load_u64(val + 8, CDB_ORDER_BIG));
     cdb_link l;
     size_t n = 0;
     cdb_status s;

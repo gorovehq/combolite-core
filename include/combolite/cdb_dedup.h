@@ -62,8 +62,8 @@ cdb_status cdb_dedup_init(struct cdb_db *db);
 /* Computes the canonical 32-byte content hash for data in the given domain:
  * - Public domain (domain_id == 0): SHA-256.
  * - Enclave domain (domain_id != 0): HMAC-SHA-256 keyed under enclave subkey. */
-cdb_status cdb_dedup_compute_hash(struct cdb_db *db, uint64_t domain_id, const void *data, size_t len,
-                                  uint8_t out_hash[CDB_DEDUP_KEY_LEN]);
+cdb_status cdb_dedup_compute_hash(struct cdb_db *db, uint64_t domain_id, const void *data,
+                                  size_t len, uint8_t out_hash[CDB_DEDUP_KEY_LEN]);
 
 /* Normalizes whitespace and line breaks in UTF-8 text for canonical deduplication:
  * - Trims leading and trailing whitespace (spaces, tabs, \r, \n).
@@ -79,8 +79,8 @@ cdb_status cdb_dedup_compute_hash(struct cdb_db *db, uint64_t domain_id, const v
  *   out_len: receives length of normalized text in bytes
  *
  * Returns CDB_OK on success, or CDB_E_BUFFER_TOO_SMALL if out_cap is insufficient. */
-cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len,
-                                    char *out, size_t out_cap, size_t *out_len);
+cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len, char *out, size_t out_cap,
+                                    size_t *out_len);
 
 /* Iterates over paragraphs or chunks delimited by double newlines (\n\n) or EOF.
  *
@@ -92,17 +92,16 @@ cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len,
  *   chunk_len: receives raw length of the paragraph in bytes (trimmed of leading/trailing space)
  *
  * If no more non-empty paragraphs remain, *chunk_len is set to 0 and CDB_OK is returned. */
-cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len,
-                                    size_t *cursor, size_t *chunk_start, size_t *chunk_len);
+cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len, size_t *cursor,
+                                    size_t *chunk_start, size_t *chunk_len);
 
 /* Computes content hash of text with optional canonical whitespace normalization:
  * - If scratch is non-NULL and scratch_cap > 0, normalizes text into scratch before hashing.
  * - If min_bytes > 0 and effective length < min_bytes, sets *skipped = 1 and bypasses hashing.
  * - Otherwise, hashes via SHA-256 (domain 0) or HMAC-SHA-256 (enclave domain). */
 cdb_status cdb_dedup_compute_hash_normalized(struct cdb_db *db, uint64_t domain_id,
-                                             const char *text, size_t len,
-                                             char *scratch, size_t scratch_cap,
-                                             size_t min_bytes,
+                                             const char *text, size_t len, char *scratch,
+                                             size_t scratch_cap, size_t min_bytes,
                                              uint8_t out_hash[CDB_DEDUP_KEY_LEN],
                                              size_t *out_norm_len, int *skipped);
 

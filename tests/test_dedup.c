@@ -208,7 +208,8 @@ static void test_dedup_telemetry_event_log_and_query(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_log_event(&db, &ev2));
 
     /* Query range [500000, 1500000) -> should get ev1 only */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_query_events(&db, 500000, 1500000, query_out, 4, &count));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_query_events(&db, 500000, 1500000, query_out, 4, &count));
     TEST_ASSERT_EQUAL_INT(1, (int)count);
     TEST_ASSERT_EQUAL_INT64(1000000, query_out[0].ts);
     TEST_ASSERT_EQUAL_UINT64(4096, query_out[0].raw_bytes);
@@ -218,7 +219,8 @@ static void test_dedup_telemetry_event_log_and_query(void)
 
     /* Query range [500000, 3000000) -> should get both ev1 and ev2 */
     count = 0;
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_query_events(&db, 500000, 3000000, query_out, 4, &count));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_query_events(&db, 500000, 3000000, query_out, 4, &count));
     TEST_ASSERT_EQUAL_INT(2, (int)count);
     TEST_ASSERT_EQUAL_INT64(1000000, query_out[0].ts);
     TEST_ASSERT_EQUAL_INT64(2000000, query_out[1].ts);
@@ -242,7 +244,8 @@ static void test_dedup_link_and_sweep(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_db());
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_init(&db));
 
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_store(&db, "books", 5, CDB_MODEL_DOCUMENT, &pool_id));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_create_store(&db, "books", 5, CDB_MODEL_DOCUMENT, &pool_id));
 
     cdb_value_writer_init(&w, doc_body, sizeof doc_body, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
     cdb_value_begin_object(&w);
@@ -252,8 +255,10 @@ static void test_dedup_link_and_sweep(void)
 
     /* Insert canonical doc and referencing doc in a transaction */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool_id, NULL, 0, doc_body, cdb_value_writer_len(&w), &doc_orig));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool_id, NULL, 0, doc_body, cdb_value_writer_len(&w), &doc_ref));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool_id, NULL, 0, doc_body,
+                                                 cdb_value_writer_len(&w), &doc_orig));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool_id, NULL, 0, doc_body,
+                                                 cdb_value_writer_len(&w), &doc_ref));
 
     /* Register canonical target */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash(&db, 0, content, strlen(content), hash));
@@ -263,7 +268,8 @@ static void test_dedup_link_and_sweep(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_register(&db, hash, &target));
 
     /* Link referencing doc to canonical target */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_link_entry(&db, cdb_ref_entry(pool_id, doc_ref), &target));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_link_entry(&db, cdb_ref_entry(pool_id, doc_ref), &target));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
 
@@ -326,7 +332,8 @@ static void test_dedup_paragraph_chunking(void)
     char chunk[128];
 
     /* First paragraph */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
     TEST_ASSERT_TRUE(len > 0);
     memcpy(chunk, doc + start, len);
     chunk[len] = '\0';
@@ -334,28 +341,33 @@ static void test_dedup_paragraph_chunking(void)
     TEST_ASSERT_NOT_NULL(strstr(chunk, "With a second line."));
 
     /* Second paragraph */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
     TEST_ASSERT_TRUE(len > 0);
     memcpy(chunk, doc + start, len);
     chunk[len] = '\0';
     TEST_ASSERT_EQUAL_STRING("Second paragraph after double newline.", chunk);
 
     /* Third paragraph */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
     TEST_ASSERT_TRUE(len > 0);
     memcpy(chunk, doc + start, len);
     chunk[len] = '\0';
     TEST_ASSERT_EQUAL_STRING("Third paragraph at the very end.", chunk);
 
     /* End of text */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_dedup_next_paragraph(doc, strlen(doc), &cursor, &start, &len));
     TEST_ASSERT_EQUAL_UINT64(0, len);
 }
 
 static void test_dedup_compute_hash_normalized_and_min_chunk(void)
 {
-    const char *text1 = "   Content-defined chunking eliminates repeated boilerplate across books.\r\n\r\n";
-    const char *text2 = "Content-defined  chunking  eliminates repeated  boilerplate across books.\n\n";
+    const char *text1 =
+        "   Content-defined chunking eliminates repeated boilerplate across books.\r\n\r\n";
+    const char *text2 =
+        "Content-defined  chunking  eliminates repeated  boilerplate across books.\n\n";
     const char *tiny = "e";
     char scratch1[256];
     char scratch2[256];
@@ -373,26 +385,24 @@ static void test_dedup_compute_hash_normalized_and_min_chunk(void)
     TEST_ASSERT_FALSE(memcmp(raw_hash1, raw_hash2, CDB_DEDUP_KEY_LEN) == 0);
 
     /* Normalized hashes MUST match identical semantic content */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash_normalized(&db, 0, text1, strlen(text1),
-                                                                    scratch1, sizeof scratch1,
-                                                                    CDB_DEDUP_MIN_CHUNK_BYTES,
-                                                                    hash1, &norm_len1, &skipped1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash_normalized(
+                                      &db, 0, text1, strlen(text1), scratch1, sizeof scratch1,
+                                      CDB_DEDUP_MIN_CHUNK_BYTES, hash1, &norm_len1, &skipped1));
     TEST_ASSERT_EQUAL_INT(0, skipped1);
     TEST_ASSERT_TRUE(norm_len1 >= CDB_DEDUP_MIN_CHUNK_BYTES);
 
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash_normalized(&db, 0, text2, strlen(text2),
-                                                                    scratch2, sizeof scratch2,
-                                                                    CDB_DEDUP_MIN_CHUNK_BYTES,
-                                                                    hash2, &norm_len2, &skipped2));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash_normalized(
+                                      &db, 0, text2, strlen(text2), scratch2, sizeof scratch2,
+                                      CDB_DEDUP_MIN_CHUNK_BYTES, hash2, &norm_len2, &skipped2));
     TEST_ASSERT_EQUAL_INT(0, skipped2);
     TEST_ASSERT_EQUAL_UINT64(norm_len1, norm_len2);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(hash1, hash2, CDB_DEDUP_KEY_LEN);
 
     /* Tiny chunk ('e', 1 byte) below CDB_DEDUP_MIN_CHUNK_BYTES must be skipped */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_dedup_compute_hash_normalized(&db, 0, tiny, strlen(tiny),
-                                                                    scratch1, sizeof scratch1,
-                                                                    CDB_DEDUP_MIN_CHUNK_BYTES,
-                                                                    tiny_hash, &tiny_len, &tiny_skipped));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_dedup_compute_hash_normalized(&db, 0, tiny, strlen(tiny), scratch1,
+                                                  sizeof scratch1, CDB_DEDUP_MIN_CHUNK_BYTES,
+                                                  tiny_hash, &tiny_len, &tiny_skipped));
     TEST_ASSERT_EQUAL_INT(1, tiny_skipped);
     TEST_ASSERT_EQUAL_UINT64(1, tiny_len);
 }
@@ -531,10 +541,10 @@ static void test_dedup_shares_the_tree_with_blobs(void)
     /* Blob keys start with the domain ID, so a large one falls among ours. */
     for (i = 1; i <= 2; i++) {
         cdb_index ix;
-        uint8_t key[40] = { 0 }, val[36] = { 0 };
+        uint8_t key[40] = {0}, val[36] = {0};
         key[0] = (uint8_t)i;
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_open(&ix, &db.pager, db.pager.catroot.dedup_root,
-                                                     &cfg.catalog_work));
+        TEST_ASSERT_EQUAL_INT(
+            CDB_OK, cdb_index_open(&ix, &db.pager, db.pager.catroot.dedup_root, &cfg.catalog_work));
         TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_index_put(&ix, key, sizeof key, val, sizeof val));
     }
 
@@ -611,7 +621,7 @@ static void test_dedup_refuses_enclave_entries(void)
 
 static void test_dedup_rejects_bad_arguments(void)
 {
-    uint8_t h[CDB_DEDUP_KEY_LEN] = { 0 };
+    uint8_t h[CDB_DEDUP_KEY_LEN] = {0};
     cdb_dedup_event ev;
     size_t n = 7;
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_db());
@@ -635,10 +645,10 @@ static cdb_status workload(int *acked)
     uint64_t st, a, b, moved, reclaimed;
     cdb_status s;
     *acked = 0;
-#define TRY(call)                  \
-    do {                           \
+#define TRY(call)                   \
+    do {                            \
         if ((s = (call)) != CDB_OK) \
-            return s;              \
+            return s;               \
     } while (0)
     TRY(open_db());
     TRY(cdb_db_create_store(&db, "docs", 4, CDB_MODEL_DOCUMENT, &st));
@@ -700,9 +710,9 @@ static void check_recovered(int acked)
 
 static void test_dedup_crash_sweep(void)
 {
-    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
-                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
-    const size_t tears[2] = { 0, 300 };
+    const cdb_crash_mode modes[4] = {CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX, CDB_CRASH_TORN,
+                                     CDB_CRASH_REORDER};
+    const size_t tears[2] = {0, 300};
     uint64_t total, op;
     int acked;
     unsigned m;
