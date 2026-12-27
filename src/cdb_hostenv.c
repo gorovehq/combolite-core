@@ -25,6 +25,31 @@ static cdb_status errno_status(void)
     return errno == ENOENT ? CDB_E_NOT_FOUND : CDB_E_IO;
 }
 
+/* States of cdb_hostenv.used[i]. */
+enum { SLOT_NEW = 0, SLOT_OPENED = 1, SLOT_CLAIMED = 2 };
+
+/* Takes file slot i when it is free: never used, or its file is closed
+ * (cdb_storage_close). The heartbeat thread opens files while another thread
+ * holds the database's lock, so two threads can want the same slot. A lock-free
+ * claim, because a lock held at a fork() would stay held in the child. */
+static int claim_slot(cdb_hostenv *he, int i)
+{
+    int seen = __atomic_load_n(&he->used[i], __ATOMIC_ACQUIRE);
+
+    if (seen == SLOT_CLAIMED
+        || (seen == SLOT_OPENED && __atomic_load_n(&he->files[i].fd, __ATOMIC_ACQUIRE) >= 0))
+        return 0;
+    if (!__atomic_compare_exchange_n(&he->used[i], &seen, SLOT_CLAIMED, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return 0;
+    /* Another thread may have used the slot between the look and the claim. */
+    if (seen == SLOT_OPENED && __atomic_load_n(&he->files[i].fd, __ATOMIC_ACQUIRE) >= 0) {
+        __atomic_store_n(&he->used[i], SLOT_OPENED, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return 1;
+}
+
 /* Opens path into a free cdb_hostfile slot of the caller's cdb_hostenv. */
 static cdb_status he_open(void *ctx, const char *path, unsigned flags, cdb_storage *out)
 {
@@ -33,22 +58,20 @@ static cdb_status he_open(void *ctx, const char *path, unsigned flags, cdb_stora
     int i;
     cdb_status s;
 
-    /* A slot is free once its file has been closed (cdb_storage_close). */
-    for (i = 0; i < CDB_HOSTENV_MAX_FILES; i++)
-        if (!he->used[i] || he->files[i].fd < 0)
-            break;
-    if (i == CDB_HOSTENV_MAX_FILES)
-        return CDB_E_BUFFER_TOO_SMALL;
     if (flags & CDB_ENV_CREATE)
         hf_flags |= CDB_HOSTFILE_CREATE;
     if (flags & CDB_ENV_READONLY)
         hf_flags |= CDB_HOSTFILE_READONLY;
     if (flags & CDB_ENV_EXCL)
         hf_flags |= CDB_HOSTFILE_EXCL; /* create-or-claim, maps to O_EXCL (#46) */
-    if ((s = cdb_hostfile_open(&he->files[i], path, hf_flags, out)) != CDB_OK)
-        return s;
-    he->used[i] = 1;
-    return CDB_OK;
+    for (i = 0; i < CDB_HOSTENV_MAX_FILES; i++)
+        if (claim_slot(he, i))
+            break;
+    if (i == CDB_HOSTENV_MAX_FILES)
+        return CDB_E_BUFFER_TOO_SMALL;
+    s = cdb_hostfile_open(&he->files[i], path, hf_flags, out);
+    __atomic_store_n(&he->used[i], s == CDB_OK ? SLOT_OPENED : SLOT_NEW, __ATOMIC_RELEASE);
+    return s;
 }
 
 static cdb_status he_remove(void *ctx, const char *path)

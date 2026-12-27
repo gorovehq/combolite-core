@@ -307,6 +307,8 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   fail-closed; crash-consistent first-zone creation (faultenv-swept). This
   completes ADR-0008 (C1 resolution + C2 allocator + C3 per-store API).
 
+- **Host environment: two threads could be given the same file slot (`fix_hostenv-file-slot-race`).**
+  Slots are now claimed and released atomically.
 - **Zone-aware, independence-preserving page allocation (#65/#67; ADR-0008 slice
   C2 of 3).** C1 landed zoned byte *resolution*; allocation was still global. A
   data page (or extent) is now drawn from **one page-size zone's own free space

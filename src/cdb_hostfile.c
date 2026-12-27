@@ -130,7 +130,8 @@ static void hf_close(void *ctx)
     cdb_hostfile *hf = (cdb_hostfile *)ctx;
     if (hf->fd >= 0) {
         close(hf->fd);
-        hf->fd = -1;
+        /* Frees the slot of a cdb_hostenv, maybe to another thread. */
+        __atomic_store_n(&hf->fd, -1, __ATOMIC_RELEASE);
     }
 }
 
