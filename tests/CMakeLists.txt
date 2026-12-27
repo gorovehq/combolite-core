@@ -380,3 +380,19 @@ set_tests_properties("combolite-core:test_facade_query_chaos" PROPERTIES
   LABELS "combolite-core"
   ENVIRONMENT "CDB_FACADE_QUERY_CHAOS=1"
   WILL_FAIL TRUE)
+
+# --- ADR-0039 F2: CMBQL writes + DDL + typed-create through the facade ---
+# Adversarial: author->write->read round-trip, document DDL/DML, typed vector
+# create, fail-closed null/oversize/param-bound/malformed, bad table/vector config,
+# and DDL-inside-a-transaction rejection. ASan+UBSan.
+cdb_add_test(test_facade_exec)
+
+# Exec chaos variant (red->green proof): the SAME binary run with
+# CDB_FACADE_EXEC_CHAOS=1 lets a valid statement compile but skips the mutation, so
+# the round-trip read-back finds 0 rows and WILL_FAIL passes - proving the write
+# path is really exercised.
+add_test(NAME "combolite-core:test_facade_exec_chaos" COMMAND test_facade_exec)
+set_tests_properties("combolite-core:test_facade_exec_chaos" PROPERTIES
+  LABELS "combolite-core"
+  ENVIRONMENT "CDB_FACADE_EXEC_CHAOS=1"
+  WILL_FAIL TRUE)

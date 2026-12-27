@@ -11,7 +11,13 @@
  * public column access - all over the same opaque, versioned boundary. No
  * internal engine row, cursor, compile-diagnostic or parameter type crosses it;
  * only the opaque cdb_query handle, the public cdb_query_error, and the public
- * cdb_value column surface do. Any further engine surface is F2+ and NOT here.
+ * cdb_value column surface do.
+ * Scope at F2 (ADR-0039): the authoring surface - CMBQL writes and DDL submitted
+ * as compiled text (cdb_conn_exec), and the two typed-create shapes that have no
+ * CMBQL grammar (cdb_conn_create_table, cdb_conn_create_vector) via PUBLIC mirror
+ * config structs. The internal table/vector definition and the write/compile
+ * machinery stay in the facade .c; only the public mirrors and typed parameters
+ * cross the boundary. Any further engine surface is F3+ and NOT here.
  *
  * Boundary contract (fail-closed, enforced by tools/check_opaque_boundary.sh):
  *   - this header includes ONLY other public combolite/ headers, never a
@@ -41,10 +47,11 @@ extern "C" {
  * time comparisons (e.g. #if CDB_ABI_VERSION >= 10100). Pair it with the
  * runtime cdb_abi_version() below to detect a compile-vs-link skew. */
 #define CDB_ABI_VERSION_MAJOR 0
-/* MINOR bumped 1 -> 2 for the additive F1 query/iteration surface (ADR-0018):
- * every F0 symbol, signature and struct is byte-for-byte unchanged; only new
- * symbols are added, so the change is additive within major 0. */
-#define CDB_ABI_VERSION_MINOR 2
+/* MINOR bumped 2 -> 3 for the additive F2 authoring surface (ADR-0039): every F0
+ * and F1 symbol, signature and struct is byte-for-byte unchanged; only new
+ * symbols and new public mirror structs are added, so the change is additive
+ * within major 0. (It was bumped 1 -> 2 for the F1 query surface, ADR-0018.) */
+#define CDB_ABI_VERSION_MINOR 3
 #define CDB_ABI_VERSION_PATCH 0
 #define CDB_ABI_VERSION \
     ((CDB_ABI_VERSION_MAJOR * 10000) + (CDB_ABI_VERSION_MINOR * 100) + CDB_ABI_VERSION_PATCH)
@@ -212,6 +219,128 @@ cdb_status cdb_query_column(const cdb_query *q, size_t i, cdb_value_type *kind, 
  * A double close is guarded (returns CDB_E_INVALID_ARG, never a use-after-free).
  * cdb_query_close(NULL) is a safe no-op returning CDB_E_INVALID_ARG. */
 cdb_status cdb_query_close(cdb_query *q);
+
+/* ----------------------------------------------------- authoring (F2) */
+
+/* F2 (ADR-0039) adds the authoring surface over the same opaque, fail-closed,
+ * bounded boundary: CMBQL writes and DDL as compiled text (cdb_conn_exec), and
+ * two typed-create shapes that have no CMBQL grammar (cdb_conn_create_table,
+ * cdb_conn_create_vector) via the PUBLIC mirror config structs below. No internal
+ * engine definition or write/compile type crosses this boundary. */
+
+/* Submits a CMBQL statement that WRITES or performs DDL - INSERT / UPDATE /
+ * DELETE / LINK / UNLINK / APPEND, and CREATE STORE / SERIES / ENCLAVE KEY /
+ * LINK TYPE / GRANT. The text is COMPILED against the connection's catalog and
+ * run on the connection's own database (it is never string-built into an engine
+ * call), so a malformed statement is rejected with a typed, positional error and
+ * never executes. This call is STATUS-ONLY: it returns no rows and no result
+ * value - to read a generated id or a written row, run cdb_conn_query afterwards.
+ *
+ * params (with n_params) binds typed placeholders ($0, $1, ...): user data is
+ * bound as TYPED cdb_value parameters, never interpolated into the text, so a
+ * caller cannot inject CMBQL. Build each value with the public cdb_value writer
+ * in LITTLE-endian (CDB_ORDER_LITTLE); for variable-size values the referenced
+ * payload must outlive the call. Pass NULL/0 for no parameters.
+ *
+ * Atomicity is the caller's: wrap several statements in cdb_conn_tx_begin /
+ * cdb_conn_tx_commit for all-or-nothing. Otherwise each data mutation autocommits.
+ * A DDL statement (CREATE ...) commits immediately and MUST NOT be run inside an
+ * open transaction.
+ *
+ * Fail-closed and owner-bound: on ANY error every byte the facade allocated is
+ * released and the typed status is returned; no partial facade state escapes.
+ * When err is non-NULL it is filled on a compile error (and zeroed on success);
+ * pass NULL to ignore the diagnostic.
+ *
+ * CDB_E_INVALID_ARG: c or cmbql is NULL, len is 0, len exceeds the facade's
+ * exec-text bound (a DoS control), n_params exceeds the facade's parameter bound,
+ * or params is NULL with a nonzero n_params. CDB_E_OUT_OF_BUDGET: an allocation
+ * failed or the instruction budget was exceeded. Other codes (and *err) propagate
+ * from the compiler on a malformed statement, or from the executor at runtime. */
+cdb_status cdb_conn_exec(cdb_conn *c, const char *cmbql, size_t len, const cdb_value *params,
+                         size_t n_params, cdb_query_error *err);
+
+/* Row vs. column physical layout for a typed table (public mirror; maps 1:1 to
+ * the engine's layout without exposing its type). */
+typedef enum cdb_conn_table_layout {
+    CDB_CONN_TABLE_LAYOUT_ROW = 0,   /* row-oriented (default) */
+    CDB_CONN_TABLE_LAYOUT_COLUMN = 1 /* column-oriented */
+} cdb_conn_table_layout;
+
+/* One typed column of a table (public mirror of the engine's column shape; every
+ * field is public or primitive, so the ABI is stable while the engine layout is
+ * free to evolve). */
+typedef struct cdb_conn_column {
+    const char *name;
+    size_t name_len;
+    cdb_value_type type;          /* a concrete CDB_TYPE_*, not NULL or UNKNOWN */
+    int not_null;                 /* nonzero: reject a NULL in this column */
+    const uint8_t *default_value; /* one encoded value of `type`, or NULL for none */
+    size_t default_len;
+} cdb_conn_column;
+
+/* A typed table definition (public mirror). Primary-key columns become not-null.
+ * A zeroed struct with columns/ncolumns set is a valid row-layout, history-on,
+ * no-primary-key table. */
+typedef struct cdb_conn_table_def {
+    const cdb_conn_column *columns;
+    unsigned ncolumns;
+    const unsigned *primary_key; /* positions in columns[]; NULL/0 for none */
+    unsigned npk;
+    uint32_t keep;               /* 0: keep every revision; N: keep the last N */
+    cdb_conn_table_layout layout;
+    uint32_t group_rows;         /* column-layout tuning; 0: a default */
+    uint32_t chunk_cap;          /* 0: a default; also the largest row the table takes */
+} cdb_conn_table_def;
+
+/* Creates a typed table (a relational store with columns, an optional primary
+ * key, the given revision policy and layout) and writes its store id to *store.
+ * Commits immediately, so it MUST NOT be called inside a transaction. A typed
+ * table is the one relational shape with no CMBQL grammar; untyped stores of any
+ * model are created with cdb_conn_exec("CREATE STORE ... MODEL ...").
+ *
+ * CDB_E_INVALID_ARG: c, name, def, def->columns or store is NULL, len or
+ * ncolumns is 0, ncolumns exceeds the facade's column bound (a DoS control), or a
+ * primary-key position is out of range. CDB_E_EXISTS: the name is taken. Other
+ * codes propagate from the engine (e.g. a bad default or a non-indexable primary
+ * key). On any error *store is left 0. */
+cdb_status cdb_conn_create_table(cdb_conn *c, const char *name, size_t len,
+                                 const cdb_conn_table_def *def, uint64_t *store);
+
+/* Distance measure for a vector collection (public mirror; maps 1:1 without
+ * exposing the engine's measure constants). */
+typedef enum cdb_conn_vec_measure {
+    CDB_CONN_VEC_BASE = 0,      /* the collection's base measure (in a query) */
+    CDB_CONN_VEC_COSINE = 1,    /* 1 - cosine similarity */
+    CDB_CONN_VEC_DOT = 2,       /* -dot product */
+    CDB_CONN_VEC_EUCLIDEAN = 3, /* L2 distance */
+    CDB_CONN_VEC_HAMMING = 4    /* differing bits; binary vectors only */
+} cdb_conn_vec_measure;
+
+/* A vector collection's fixed settings (public mirror). The model strings are
+ * the caller's and are copied at create; the referenced bytes need only outlive
+ * this call. elem is the public element type (cdb_value.h: CDB_VEC_F32, ...). */
+typedef struct cdb_conn_vec_config {
+    cdb_vector_elem elem;
+    uint32_t dims; /* 1 .. 65535 */
+    cdb_conn_vec_measure measure;
+    const char *model;
+    size_t model_len;
+    const char *model_version;
+    size_t model_version_len;
+} cdb_conn_vec_config;
+
+/* Creates a vector collection with the given fixed config and writes its id to
+ * *id. Commits immediately, so it MUST NOT be called inside a transaction. This
+ * is the one vector shape with no CMBQL grammar; vectors are inserted afterward
+ * with cdb_conn_exec("INSERT INTO VECTORS ...").
+ *
+ * CDB_E_INVALID_ARG: c, name, cfg or id is NULL, len is 0, dims is 0 or exceeds
+ * 65535, measure is unknown, or a model string is over the engine's bound.
+ * CDB_E_EXISTS: the name is taken. Other codes propagate from the engine. On any
+ * error *id is left 0. */
+cdb_status cdb_conn_create_vector(cdb_conn *c, const char *name, size_t len,
+                                  const cdb_conn_vec_config *cfg, uint64_t *id);
 
 #ifdef __cplusplus
 }

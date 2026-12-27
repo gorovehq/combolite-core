@@ -7,13 +7,17 @@
 #
 # F1 (ADR-0018) adds the compiled-query pass-throughs: the facade now drives
 # cdb_compile_query + cdb_exec_open/next/close (and names the cdb_exec_row /
-# cdb_exec_cursor / cdb_eval_param types to marshal them). The gate is
-# STRENGTHENED, not weakened: the blanket cdb_exec_/cdb_compile/cdb_eval_ bans are
-# replaced by an allow-list of exactly those primitives, while every real engine
-# operation stays forbidden - the bundled cdb_db_query entry, the evaluation
-# functions (cdb_eval_expr/predicate/compare/ctx/make/...), the exec helpers
-# (mock scan, row get/copy), table DDL/DML, and all data-mutation / enclave /
-# blob / crdt / reconcile / trigger surface. Mirrored in tests/test_facade_opaque.c.
+# cdb_exec_cursor / cdb_eval_param types to marshal them).
+# F2 (ADR-0039) adds the authoring pass-throughs: cdb_compile_proc +
+# cdb_proc_vm_init/exec (run a CMBQL write/DDL statement) and the two typed-create
+# primitives cdb_table_create / cdb_vec_create (the table/vector shapes that have
+# no CMBQL grammar). The gate stays STRENGTHENED, not weakened: these move from
+# blanket-forbidden to an explicit allow-list (and the positive required-presence
+# list), while every real engine operation stays forbidden - the bundled
+# cdb_db_query entry, the evaluation functions, the exec helpers, cdb_db_create_store
+# (CREATE STORE goes through the compiled proc, not a direct call), cdb_table_insert
+# (DML goes through the proc), and all enclave / blob / crdt / reconcile / trigger
+# surface. Mirrored in tests/test_facade_opaque.c.
 set -euo pipefail
 IFS=$'\n\t'
 
@@ -33,11 +37,13 @@ forbidden=(
   'cdb_eval_ctx_' 'cdb_eval_make_' 'cdb_eval_is_'
   # Non-primitive exec helpers (the cdb_exec_row/_cursor TYPES are allowed).
   'cdb_exec_set_mock_scan' 'cdb_exec_row_get_field' 'cdb_exec_row_copy'
-  # Compile of stored procedures (text query only is allowed).
-  'cdb_compile_proc'
-  # Table DDL/DML (cdb_table_buffers_size provisioning is allowed; these are not).
-  'cdb_table_create' 'cdb_table_insert' 'cdb_table_column'
+  # Table/vector DML stays forbidden: writes go through the compiled proc path
+  # (cdb_conn_exec), never a direct engine insert.
+  'cdb_table_insert'
   # Data-mutation / schema / enclave / blob / crdt / reconcile / trigger surface.
+  # NOTE: cdb_db_create_store stays forbidden - CREATE STORE goes through the
+  # compiled proc, not a direct call; only typed table/vector create (which have
+  # no CMBQL grammar) are the allowed F2 primitives below.
   'cdb_db_create_store' 'cdb_db_add_schema' 'cdb_db_blob_'
   'cdb_open_enclave' 'cdb_db_open_enclave' 'cdb_db_rotate_'
   'cdb_db_trigger_' 'cdb_db_crdt_' 'cdb_db_reconcile'
@@ -52,10 +58,13 @@ for tok in "${forbidden[@]}"; do
   fi
 done
 
-# Positive: it DOES drive the allowed pass-through entry points, including the F1
-# compiled-query primitives (compile text + open/next/close the cursor).
+# Positive: it DOES drive the allowed pass-through entry points - F0, the F1
+# compiled-query primitives (compile text + open/next/close the cursor), and the
+# F2 authoring primitives (compile + run a proc; typed table/vector create).
 for tok in 'cdb_db_open' 'cdb_db_close' 'cdb_tx_begin' 'cdb_tx_commit' 'cdb_tx_abort' \
-           'cdb_compile_query' 'cdb_exec_open' 'cdb_exec_next' 'cdb_exec_close'; do
+           'cdb_compile_query' 'cdb_exec_open' 'cdb_exec_next' 'cdb_exec_close' \
+           'cdb_compile_proc' 'cdb_proc_vm_init' 'cdb_proc_exec' 'cdb_table_create' \
+           'cdb_vec_create'; do
   if ! grep -qF "$tok" "$facade"; then
     echo "no-engine-logic FAIL: expected pass-through missing: $tok" >&2
     fail=1
