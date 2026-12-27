@@ -142,10 +142,10 @@ static void make_people(cdb_conn *c, uint64_t *store)
 /* ---- author -> write -> read round-trip through the facade (F2a exec + F1 query).
  *
  * Uses the document model: cdb_conn_exec creates the store and inserts a document,
- * then cdb_conn_query reads it back. (Typed-table *column* population from a CMBQL
- * JSON insert is an engine/compiler item - the proc's table insert passes a
- * name-keyed object, which populates a bare store but not typed columns; see the
- * F2 follow-up. The facade authoring surface itself is what F2 proves here.) ---- */
+ * then cdb_conn_query reads it back. (The JSON-string table insert still stores an
+ * opaque string for bare stores; typed-table *column* population landed as the
+ * col-list / VALUES form in #166 / ADR-0040, proved by test_typed_insert_cols
+ * below. The facade authoring surface itself is what F2 proves here.) ---- */
 static void test_exec_write_read_roundtrip(void)
 {
     cdb_conn *c = open_c();
@@ -175,6 +175,60 @@ static void test_create_table_queryable(void)
     cdb_conn *c = open_c();
     uint64_t store = 0;
     make_people(c, &store);
+    TEST_ASSERT_EQUAL_INT(0, query_rows(c, "SELECT name FROM Scan(\"people\")", NULL, 0));
+    close_c(c);
+}
+
+/* ---- #166 / ADR-0040: typed-table INSERT (col-list / VALUES) populates the
+ * typed columns, read back through a relational Scan.
+ *
+ * Before the fix this is red two ways: the (cols) VALUES (...) grammar did not
+ * exist (compile error), and the old string path never populated typed columns.
+ * Under CDB_FACADE_EXEC_CHAOS the mutation is skipped, so the read-back finds 0
+ * rows -> this binary fails -> the WILL_FAIL chaos variant passes, proving the
+ * typed write is really exercised. ---- */
+static void test_typed_insert_cols(void)
+{
+    cdb_conn *c = open_c();
+    uint64_t store = 0;
+    cdb_query_error err;
+    const char *ins = "INSERT INTO TABLE \"people\" (id, name) VALUES (1, \"Ada\");";
+    char got[64];
+    memset(&err, 0, sizeof err);
+    make_people(c, &store);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, ins, strlen(ins), NULL, 0, &err),
+                                  err.message);
+    /* The typed column `name` reads back for the row whose typed column `id` == 1. */
+    got[0] = '\0';
+    TEST_ASSERT_EQUAL_INT(
+        1, query_rows(c, "SELECT name FROM Scan(\"people\") WHERE id == 1", got, sizeof got));
+    TEST_ASSERT_EQUAL_STRING("Ada", got);
+    close_c(c);
+}
+
+/* ---- fail-closed: the typed col-list INSERT rejects unknown columns, a
+ * column/value count mismatch, and a duplicate column; nothing is written. ---- */
+static void test_typed_insert_failclosed(void)
+{
+    cdb_conn *c = open_c();
+    uint64_t store = 0;
+    cdb_query_error err;
+    /* An unknown column resolves to CDB_E_NOT_FOUND at run time (no phantom field). */
+    const char *unknown = "INSERT INTO TABLE \"people\" (nope) VALUES (1);";
+    /* More columns than values is a compile error (never runs). */
+    const char *mismatch = "INSERT INTO TABLE \"people\" (id, name) VALUES (1);";
+    /* A duplicate column is rejected by the proc handler. */
+    const char *dup = "INSERT INTO TABLE \"people\" (id, id) VALUES (1, 2);";
+    memset(&err, 0, sizeof err);
+    make_people(c, &store);
+
+    TEST_ASSERT_TRUE(cdb_conn_exec(c, unknown, strlen(unknown), NULL, 0, &err) != CDB_OK);
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_TRUE(cdb_conn_exec(c, mismatch, strlen(mismatch), NULL, 0, &err) != CDB_OK);
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_TRUE(cdb_conn_exec(c, dup, strlen(dup), NULL, 0, &err) != CDB_OK);
+    /* None of the rejects wrote a row. */
     TEST_ASSERT_EQUAL_INT(0, query_rows(c, "SELECT name FROM Scan(\"people\")", NULL, 0));
     close_c(c);
 }
@@ -357,6 +411,8 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_exec_write_read_roundtrip);
     RUN_TEST(test_create_table_queryable);
+    RUN_TEST(test_typed_insert_cols);
+    RUN_TEST(test_typed_insert_failclosed);
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
     RUN_TEST(test_exec_failclosed);

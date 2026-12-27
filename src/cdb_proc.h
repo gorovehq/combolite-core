@@ -95,6 +95,15 @@ typedef struct cdb_proc_savepoint {
  * whole-blob into a register), wired to the real cdb_db_blob_* engine. */
 #define CDB_MUT_BLOB_CREATE 0x26u
 #define CDB_MUT_BLOB_READ 0x27u
+/* #166 / ADR-0040: typed-table INSERT (col-list / VALUES). Args are
+ * [store, name0, val0, name1, val1, ...]; the handler resolves each column
+ * name to its existing field-id, sorts by field-id (canonical encoding),
+ * builds the row, and calls cdb_table_insert. A data mutation. */
+#define CDB_MUT_TABLE_INSERT_COLS 0x28u
+
+/* ADR-0040: max columns in one typed-table col-list INSERT. Bounds the
+ * compiler's register use (1 + 2*N registers) and the VM's working array. */
+#define CDB_PROC_MAX_INSERT_COLS 32u
 
 /* Virtual machine context */
 typedef struct cdb_proc_vm {
@@ -125,6 +134,12 @@ typedef struct cdb_proc_vm {
     /* Return value */
     cdb_value ret_val;
     int has_returned;
+
+    /* ADR-0040: the status of the last mutation whose logical failure was
+     * surfaced in-band (rolled back, status left in its register, procedure
+     * continued). CDB_OK if no such failure occurred. Lets a status-only caller
+     * (cdb_conn_exec) fail closed on a mutation the VM did not halt on. */
+    cdb_status last_mut_err;
 
     /* #56 FR3: whole-blob read result buffer. A BLOB_READ opcode gathers the
      * blob here and returns a CDB_TYPE_BINARY value pointing into it; it stays
