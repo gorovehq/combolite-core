@@ -225,6 +225,54 @@ static void test_cond_broadcast(void)
     env.ops->mutex_destroy(env.ctx, m);
 }
 
+/* Threads opening files in one environment never share a slot: each reads back
+ * what it wrote to its own file. */
+struct open_files_args {
+    unsigned id;
+    cdb_status result;
+};
+
+static void open_files_task(void *arg)
+{
+    struct open_files_args *a = arg;
+    unsigned i;
+    char path[600];
+    cdb_status s = CDB_OK;
+
+    snprintf(path, sizeof path, "%s.f%u", base_path, a->id);
+    for (i = 0; i < 3000 && s == CDB_OK; i++) {
+        cdb_storage st;
+        uint32_t out = a->id * 100000u + i, back = 0;
+        if ((s = env.ops->open(env.ctx, path, CDB_ENV_CREATE, &st)) != CDB_OK)
+            break;
+        if ((s = cdb_storage_program(&st, 0, &out, sizeof out)) == CDB_OK
+            && (s = cdb_storage_read(&st, 0, &back, sizeof back)) == CDB_OK && back != out)
+            s = CDB_E_CORRUPT;
+        cdb_storage_close(&st);
+    }
+    unlink(path);
+    a->result = s;
+}
+
+static void test_open_files_from_threads(void)
+{
+    enum { N = 4 };
+    cdb_thread *t[N];
+    struct open_files_args args[N];
+    unsigned i;
+
+    for (i = 0; i < N; i++) {
+        args[i].id = i;
+        args[i].result = CDB_E_IO;
+        TEST_ASSERT_EQUAL_INT(CDB_OK,
+                              env.ops->thread_create(env.ctx, &t[i], open_files_task, &args[i]));
+    }
+    for (i = 0; i < N; i++)
+        TEST_ASSERT_EQUAL_INT(CDB_OK, env.ops->thread_join(env.ctx, t[i]));
+    for (i = 0; i < N; i++)
+        TEST_ASSERT_EQUAL_INT(CDB_OK, args[i].result);
+}
+
 static void test_cond_timedwait_timeout(void)
 {
     cdb_mutex *m = NULL;
@@ -848,6 +896,7 @@ int main(void)
     RUN_TEST(test_mutex_mutual_exclusion);
     RUN_TEST(test_cond_signal);
     RUN_TEST(test_cond_broadcast);
+    RUN_TEST(test_open_files_from_threads);
     RUN_TEST(test_cond_timedwait_timeout);
     RUN_TEST(test_single_threaded_null_hooks);
     RUN_TEST(test_heartbeat_thread_runs_and_stops);
