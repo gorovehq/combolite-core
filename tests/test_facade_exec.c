@@ -295,6 +295,77 @@ static void test_composite_pk_long_string_value(void)
     close_c(c);
 }
 
+/* Reads column 0 of every row of `sql` as an INT (via cdb_value_read on the
+ * borrowed encoded bytes), into out[0..*n). Returns the row count. */
+static int query_ints(cdb_conn *c, const char *sql, int64_t *out, int cap, int *n)
+{
+    cdb_query *q = NULL;
+    cdb_query_error err;
+    int has = 0;
+    int rows = 0;
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_query(c, sql, strlen(sql), &q, &err),
+                                  err.message);
+    for (;;) {
+        const void *data = NULL;
+        size_t len = 0;
+        cdb_value_type kind;
+        cdb_value val;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_next(q, &has));
+        if (!has) {
+            break;
+        }
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_column(q, 0, &kind, &data, &len));
+        TEST_ASSERT_EQUAL_INT(CDB_TYPE_INT, kind);
+        /* The whole point of the fix: a computed scalar must present decodable
+         * encoded bytes, not a NULL pointer. */
+        TEST_ASSERT_NOT_NULL(data);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_read(data, len, CDB_ORDER_LITTLE, &val));
+        TEST_ASSERT_EQUAL_INT(CDB_TYPE_INT, val.type);
+        if (rows < cap) {
+            out[rows] = val.as.i64;
+        }
+        rows++;
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_close(q));
+    if (n != NULL) {
+        *n = rows;
+    }
+    return rows;
+}
+
+/* ---- Regression: the facade query presents a COMPUTED scalar ($entry_id, an
+ * engine-assigned id produced by the evaluator with no stored encoding) as a
+ * decodable INT. Before the fix cdb_query_column returned kind=INT with a NULL
+ * data pointer (it only presented stored-backed values via start/payload), so a
+ * consumer could not read a document body's entry id -- which ADR-0002's
+ * spine->body `doc_entry` link depends on (combolite-selfdoc dogfood). ---- */
+static void test_query_computed_scalar_entry_id(void)
+{
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    const char *cs = "CREATE STORE \"b\" MODEL document;";
+    int64_t ids[4];
+    int n = 0;
+    int i;
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, cs, strlen(cs), NULL, 0, &err),
+                                  err.message);
+    for (i = 0; i < 3; i++) {
+        const char *ins = "INSERT INTO \"b\" (\"body\", \"sum\");";
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, ins, strlen(ins), NULL, 0, &err),
+                                      err.message);
+    }
+    /* Each document's engine-assigned entry id reads back, distinct and
+     * monotonically increasing by one in insert order. */
+    TEST_ASSERT_EQUAL_INT(3, query_ints(c, "SELECT Field(\"$entry_id\") FROM Scan(\"b\")", ids,
+                                        (int)(sizeof ids / sizeof ids[0]), &n));
+    TEST_ASSERT_EQUAL_INT(3, n);
+    TEST_ASSERT_EQUAL_INT64(ids[0] + 1, ids[1]);
+    TEST_ASSERT_EQUAL_INT64(ids[1] + 1, ids[2]);
+    close_c(c);
+}
+
 /* ---- document model DDL + DML through the facade ---- */
 static void test_exec_document_ddl_dml(void)
 {
@@ -476,6 +547,7 @@ int main(void)
     RUN_TEST(test_typed_insert_cols);
     RUN_TEST(test_typed_insert_failclosed);
     RUN_TEST(test_composite_pk_long_string_value);
+    RUN_TEST(test_query_computed_scalar_entry_id);
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
     RUN_TEST(test_exec_failclosed);
