@@ -43,7 +43,8 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   entry by the hash of its content (optionally after whitespace normalization, whole or per
   paragraph), link duplicates to the canonical entry with the `$dedup` link type, and log and query
   telemetry events. `cdb_db_compact` now also removes index rows that no live link refers to. Public
-  stores only; entries of an enclave store are refused with `CDB_E_SECURITY`.
+  stores only; entries of an enclave store are refused with `CDB_E_SECURITY`. Documented in
+  the user manual (section 14), the API reference (section 17) and the theory of operation (4.7).
 
 - **Enclave directory records (M27 Slice A, `feat_m27-enclave-directory`).** An enclave is now a
   persistent catalog object (spec 14.3.4): `cdb_catalog_create_enclave` writes a kind-3 record into

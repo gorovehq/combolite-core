@@ -320,6 +320,7 @@
         <li><a href="#security-api">14. Security, Enclaves &amp; Tamper Audit (cdb_crypto.h, cdb_audit.h)</a></li>
         <li><a href="#value-encoding">15. Value Serialization &amp; Type System (combolite/cdb_value.h)</a></li>
         <li><a href="#math-api">16. Zero-Allocation Mathematical, DSP &amp; Scientific Engine (cdb_math.h)</a></li>
+        <li><a href="#dedup-api">17. Content Deduplication (combolite/cdb_dedup.h)</a></li>
       </ul>
     </aside>
 
@@ -836,8 +837,8 @@ cdb_status s = cdb_db_open(&amp;db, &amp;cfg);</code></pre>
             <span class="api-func-name">cdb_db_compact</span>
             <span class="badge badge-update">UPDATE</span>
           </div>
-          <p>Iterates across free-space freelists, migrates live B+Tree nodes and document revision chains to contiguous page ranges, frees abandoned overflow chains, and updates the catalog root page.</p>
-          <pre><code>cdb_status cdb_db_compact(cdb_db *db, size_t page_limit, size_t *pages_freed);</code></pre>
+          <p>Reconciles, reclaims the space of dropped stores, removes deduplication index rows that no live link refers to (see <a href="#dedup-api" style="color: var(--accent);">section 17</a>), moves live pages down into free space, and releases the free end of the file.</p>
+          <pre><code>cdb_status cdb_db_compact(cdb_db *db, uint64_t max_moves, uint64_t *moved, uint64_t *reclaimed);</code></pre>
           <table>
             <thead>
               <tr>
@@ -857,34 +858,43 @@ cdb_status s = cdb_db_open(&amp;db, &amp;cfg);</code></pre>
                 <td><code>cdb_db*</code></td>
                 <td><span class="dir-inout">[In/Out]</span></td>
                 <td>Open database handle.</td>
-                <td>Must be open and write-capable.</td>
+                <td>Must be open, writable and outside a transaction.</td>
                 <td>Caller owned.</td>
               </tr>
               <tr>
                 <td><span class="arg-pos">2nd</span></td>
-                <td><code>page_limit</code></td>
-                <td><code>size_t</code></td>
+                <td><code>max_moves</code></td>
+                <td><code>uint64_t</code></td>
                 <td><span class="dir-in">[In]</span></td>
-                <td>Maximum number of fragmented pages to process in this incremental invocation.</td>
-                <td>Pass 0 to compact until complete; or limit (e.g. 100) for time-sliced maintenance.</td>
+                <td>Most pages to move in this call.</td>
+                <td>UINT64_MAX for a full compaction; a smaller number (e.g. 100) spreads the work over several calls; 0 moves no pages.</td>
                 <td>Passed by value.</td>
               </tr>
               <tr>
                 <td><span class="arg-pos">3rd</span></td>
-                <td><code>pages_freed</code></td>
-                <td><code>size_t*</code></td>
+                <td><code>moved</code></td>
+                <td><code>uint64_t*</code></td>
                 <td><span class="dir-out">[Out]</span></td>
-                <td>Pointer to size_t receiving the number of pages reclaimed and returned to freelist.</td>
+                <td>Receives the number of pages moved.</td>
+                <td>Must not be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>reclaimed</code></td>
+                <td><code>uint64_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the number of pages released from the end of the file.</td>
                 <td>Must not be NULL.</td>
                 <td>Caller allocated.</td>
               </tr>
             </tbody>
           </table>
-          <p><strong>Returns:</strong> CDB_OK on successful compaction; CDB_E_READ_ONLY if database is read-only.</p>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_STATE inside a transaction; CDB_E_BUSY if another process holds the baton.</p>
           <div style="margin-top: 1rem;">
             <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
-            <pre><code>size_t freed = 0;
-cdb_status s = cdb_db_compact(&amp;db, 256, &amp;freed);</code></pre>
+            <pre><code>uint64_t moved = 0, reclaimed = 0;
+cdb_status s = cdb_db_compact(&amp;db, UINT64_MAX, &amp;moved, &amp;reclaimed);</code></pre>
           </div>
         </div>
 
@@ -13084,6 +13094,812 @@ cdb_math_astro_radec_to_altaz(83.63, 22.01, 37.77, -122.41, now_ns, &amp;alt, &a
           <div style="margin-top: 1rem;">
             <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
             <pre><code>double w = cdb_math_thermal_radiation_power(0.95, 0.01, 373.15);</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 17: Content Deduplication (combolite/cdb_dedup.h) -->
+      <section id="dedup-api">
+        <h2>17. Content Deduplication (combolite/cdb_dedup.h)</h2>
+        <p>
+          Records which entries have the same content: an index from content hash to canonical entry, links from each duplicate to that entry, and an event log. It never rewrites or removes a duplicate. It covers public stores only, and index rows are advisory: recent ones can be lost in a crash, which costs a missed duplicate, never content. For a complete worked example see <a href="user-manual.html#dedup-guide" style="color: var(--accent);">section 14 of the User Manual</a>.
+        </p>
+        <pre><code>#define CDB_DEDUP_KEY_LEN 32u
+#define CDB_DEDUP_MIN_CHUNK_BYTES 64u
+
+typedef struct cdb_dedup_target {
+    uint64_t store_id;
+    uint64_t entry_id;
+    uint64_t raw_bytes;      /* size of the content, as given by the caller */
+} cdb_dedup_target;
+
+typedef struct cdb_dedup_event {
+    int64_t ts;              /* (ts, seq) is the event's key */
+    uint64_t seq;
+    uint8_t hash[CDB_DEDUP_KEY_LEN];
+    uint64_t raw_bytes;
+    uint64_t bytes_saved;    /* the caller's figure */
+    uint64_t source_store;   /* the duplicate */
+    uint64_t source_entry;
+    uint64_t target_entry;   /* the canonical entry */
+} cdb_dedup_event;</code></pre>
+
+        <!-- cdb_dedup_init -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_init</span>
+            <span class="badge badge-create">CREATE</span>
+          </div>
+          <p>Creates the <code>$dedup</code> link type if the database does not have it yet. Call it once per database before <code>cdb_dedup_link</code>; calling it again does nothing.</p>
+          <pre><code>cdb_status cdb_dedup_init(struct cdb_db *db);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open and outside a transaction.</td>
+                <td>Caller owned.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_STATE inside a transaction, or if a link type named <code>$dedup</code> exists with other rules than N:M and tombstone on delete.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_status s = cdb_dedup_init(&amp;db);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_compute_hash -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_compute_hash</span>
+            <span class="badge badge-c99">STATUS</span>
+          </div>
+          <p>Computes the content hash of a byte range, exactly as given.</p>
+          <pre><code>cdb_status cdb_dedup_compute_hash(struct cdb_db *db, uint64_t domain_id, const void *data, size_t len, uint8_t out_hash[CDB_DEDUP_KEY_LEN]);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>domain_id</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Encryption domain to hash for.</td>
+                <td>0 for public content (SHA-256); otherwise the ID of an open enclave (HMAC-SHA-256 under its hash subkey).</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>data</code></td>
+                <td><code>const void*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Bytes to hash.</td>
+                <td>May be NULL only if len is 0.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>len</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Number of bytes.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>out_hash</code></td>
+                <td><code>uint8_t[CDB_DEDUP_KEY_LEN]</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the 32-byte content hash.</td>
+                <td>Must not be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_SECURITY if domain_id names an enclave that is not open.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>uint8_t hash[CDB_DEDUP_KEY_LEN];
+cdb_status s = cdb_dedup_compute_hash(&amp;db, 0, data, len, hash);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_normalize_text -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_normalize_text</span>
+            <span class="badge badge-c99">STATUS</span>
+          </div>
+          <p>Writes a copy of UTF-8 text with regular whitespace: trims the ends, turns CRLF and CR into LF, reduces runs of spaces and tabs to one space, and reduces two or more line breaks to one blank line.</p>
+          <pre><code>cdb_status cdb_dedup_normalize_text(const char *in, size_t in_len, char *out, size_t out_cap, size_t *out_len);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>in</code></td>
+                <td><code>const char*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Text to normalize.</td>
+                <td>May be NULL only if in_len is 0.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>in_len</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Length of the text in bytes.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>out</code></td>
+                <td><code>char*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the normalized text, without a terminating NUL.</td>
+                <td>in_len bytes are always enough.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>out_cap</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Capacity of out in bytes.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>out_len</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the length of the normalized text.</td>
+                <td>May be NULL. Not set on an error.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_BUFFER_TOO_SMALL if out_cap is too small.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>char norm[4096];
+size_t norm_len = 0;
+cdb_status s = cdb_dedup_normalize_text(text, len, norm, sizeof norm, &amp;norm_len);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_next_paragraph -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_next_paragraph</span>
+            <span class="badge badge-read">READ</span>
+          </div>
+          <p>Finds the next paragraph of a text without copying it. A paragraph ends at an empty line or at the end of the text. A line holding only spaces, or a line break written as a lone CR, does not end one.</p>
+          <pre><code>cdb_status cdb_dedup_next_paragraph(const char *text, size_t text_len, size_t *cursor, size_t *chunk_start, size_t *chunk_len);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>text</code></td>
+                <td><code>const char*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Text to scan.</td>
+                <td>May be NULL only if text_len is 0.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>text_len</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Length of the text in bytes.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>cursor</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Position in the text, moved past the paragraph.</td>
+                <td>Start with 0.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>chunk_start</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the byte offset of the paragraph.</td>
+                <td>Must not be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>chunk_len</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives its length, without surrounding whitespace.</td>
+                <td>0 when no paragraph is left.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success, also at the end of the text; CDB_E_INVALID_ARG for a NULL argument.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>size_t cursor = 0, start, len;
+while (cdb_dedup_next_paragraph(text, text_len, &amp;cursor, &amp;start, &amp;len) == CDB_OK &amp;&amp; len &gt; 0) {
+    /* the paragraph is text + start, len bytes */
+}</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_compute_hash_normalized -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_compute_hash_normalized</span>
+            <span class="badge badge-c99">STATUS</span>
+          </div>
+          <p>Normalizes text into a scratch buffer and hashes the result. Text shorter than <code>min_bytes</code> after normalization is skipped.</p>
+          <pre><code>cdb_status cdb_dedup_compute_hash_normalized(struct cdb_db *db, uint64_t domain_id, const char *text, size_t len, char *scratch, size_t scratch_cap, size_t min_bytes, uint8_t out_hash[CDB_DEDUP_KEY_LEN], size_t *out_norm_len, int *skipped);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>domain_id</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Encryption domain to hash for.</td>
+                <td>0 for public content (SHA-256); otherwise the ID of an open enclave (HMAC-SHA-256 under its hash subkey).</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>text</code></td>
+                <td><code>const char*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Text to hash.</td>
+                <td>May be NULL only if len is 0.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>len</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Length of the text in bytes.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>scratch</code></td>
+                <td><code>char*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Work buffer for the normalized text.</td>
+                <td>NULL hashes the text as it is.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">6th</span></td>
+                <td><code>scratch_cap</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Capacity of scratch in bytes.</td>
+                <td>len is always enough; 0 hashes the text as it is.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">7th</span></td>
+                <td><code>min_bytes</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Shortest text to hash.</td>
+                <td>Usually <code>CDB_DEDUP_MIN_CHUNK_BYTES</code> (64); 0 for no minimum.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">8th</span></td>
+                <td><code>out_hash</code></td>
+                <td><code>uint8_t[CDB_DEDUP_KEY_LEN]</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the 32-byte content hash.</td>
+                <td>Must not be NULL. Not set if the text is skipped.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">9th</span></td>
+                <td><code>out_norm_len</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the length after normalization.</td>
+                <td>May be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">10th</span></td>
+                <td><code>skipped</code></td>
+                <td><code>int*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives 1 if the text was too short, else 0.</td>
+                <td>May be NULL, but then a skipped text looks like a hashed one.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success, also when skipped; CDB_E_BUFFER_TOO_SMALL if scratch is too small; CDB_E_SECURITY if domain_id names an enclave that is not open.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>char scratch[4096];
+uint8_t hash[CDB_DEDUP_KEY_LEN];
+size_t norm_len = 0;
+int skipped = 0;
+cdb_status s = cdb_dedup_compute_hash_normalized(&amp;db, 0, text, len, scratch, sizeof scratch,
+                                                 CDB_DEDUP_MIN_CHUNK_BYTES, hash, &amp;norm_len, &amp;skipped);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_lookup -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_lookup</span>
+            <span class="badge badge-read">READ</span>
+          </div>
+          <p>Looks up the canonical entry for a content hash. The entry may have been deleted since it was registered; <code>cdb_dedup_link</code> then returns CDB_E_NOT_FOUND.</p>
+          <pre><code>cdb_status cdb_dedup_lookup(struct cdb_db *db, const uint8_t hash[CDB_DEDUP_KEY_LEN], cdb_dedup_target *target, int *found);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open, with <code>cfg.catalog_work</code> set.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>hash</code></td>
+                <td><code>const uint8_t[CDB_DEDUP_KEY_LEN]</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Content hash from one of the hash functions.</td>
+                <td>32 bytes.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>target</code></td>
+                <td><code>cdb_dedup_target*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the store ID, entry ID and size given to <code>cdb_dedup_register</code>.</td>
+                <td>Set only when found.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>found</code></td>
+                <td><code>int*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives 1 if the hash is indexed, else 0.</td>
+                <td>Must not be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success, found or not; CDB_E_STATE without <code>cfg.catalog_work</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_dedup_target target;
+int found = 0;
+cdb_status s = cdb_dedup_lookup(&amp;db, hash, &amp;target, &amp;found);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_register -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_register</span>
+            <span class="badge badge-update">UPDATE</span>
+          </div>
+          <p>Records an entry as the canonical copy for a content hash, replacing any earlier one. The row is not part of a transaction: register an entry after the transaction that created it has committed.</p>
+          <pre><code>cdb_status cdb_dedup_register(struct cdb_db *db, const uint8_t hash[CDB_DEDUP_KEY_LEN], const cdb_dedup_target *target);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open, with <code>cfg.catalog_work</code> set.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>hash</code></td>
+                <td><code>const uint8_t[CDB_DEDUP_KEY_LEN]</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Content hash from one of the hash functions.</td>
+                <td>32 bytes.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>target</code></td>
+                <td><code>const cdb_dedup_target*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>The canonical entry, and the size of its content.</td>
+                <td>store_id and entry_id must not be 0. The entry is not checked to exist.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_SECURITY if the entry is in an enclave store; CDB_E_STATE without <code>cfg.catalog_work</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_dedup_target target = { store_id, entry_id, len };
+cdb_status s = cdb_dedup_register(&amp;db, hash, &amp;target);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_link -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_link</span>
+            <span class="badge badge-create">CREATE</span>
+          </div>
+          <p>Links a duplicate to its canonical entry with the <code>$dedup</code> link type. Deleting either entry later tombstones the link.</p>
+          <pre><code>cdb_status cdb_dedup_link(struct cdb_db *db, uint64_t src_store, uint64_t src_entry, uint64_t tgt_store, uint64_t tgt_entry);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be inside a transaction, after <code>cdb_dedup_init</code>.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>src_store</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Store ID of the duplicate.</td>
+                <td>Existing store.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>src_entry</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Entry ID of the duplicate.</td>
+                <td>Live entry.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>tgt_store</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Store ID of the canonical entry.</td>
+                <td>Existing store.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>tgt_entry</code></td>
+                <td><code>uint64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Entry ID of the canonical entry.</td>
+                <td>Live entry, not the duplicate itself.</td>
+                <td>Passed by value.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_EXISTS if already linked; CDB_E_NOT_FOUND if either entry is gone; CDB_E_INVALID_ARG for a link to itself; CDB_E_STATE outside a transaction or before <code>cdb_dedup_init</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_status s = cdb_dedup_link(&amp;db, store_id, entry_id, target.store_id, target.entry_id);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_log_event -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_log_event</span>
+            <span class="badge badge-update">UPDATE</span>
+          </div>
+          <p>Records an event in the deduplication log. The engine stores the figures as given and does not check them.</p>
+          <pre><code>cdb_status cdb_dedup_log_event(struct cdb_db *db, const cdb_dedup_event *ev);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open, with <code>cfg.catalog_work</code> set.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>ev</code></td>
+                <td><code>const cdb_dedup_event*</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>The event to record.</td>
+                <td>(ts, seq) is its key: a second event with the same pair replaces the first.</td>
+                <td>Caller owned, read-only.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_SECURITY if source_store is an enclave store; CDB_E_STATE without <code>cfg.catalog_work</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_status s = cdb_dedup_log_event(&amp;db, &amp;ev);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_query_events -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_query_events</span>
+            <span class="badge badge-read">READ</span>
+          </div>
+          <p>Reads logged events of a time range, ordered by (ts, seq).</p>
+          <pre><code>cdb_status cdb_dedup_query_events(struct cdb_db *db, int64_t from_ts, int64_t to_ts, cdb_dedup_event *events, size_t max, size_t *count);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be open, with <code>cfg.catalog_work</code> and <code>cfg.catalog_page</code> set.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>from_ts</code></td>
+                <td><code>int64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Start of the range, included.</td>
+                <td>In the unit used when logging.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">3rd</span></td>
+                <td><code>to_ts</code></td>
+                <td><code>int64_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>End of the range, not included.</td>
+                <td>An empty range gives no events.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">4th</span></td>
+                <td><code>events</code></td>
+                <td><code>cdb_dedup_event*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the events.</td>
+                <td>Room for max events.</td>
+                <td>Caller allocated.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">5th</span></td>
+                <td><code>max</code></td>
+                <td><code>size_t</code></td>
+                <td><span class="dir-in">[In]</span></td>
+                <td>Most events to return.</td>
+                <td>&gt;= 0.</td>
+                <td>Passed by value.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">6th</span></td>
+                <td><code>count</code></td>
+                <td><code>size_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the number returned.</td>
+                <td>Must not be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_UNSUPPORTED without <code>cfg.catalog_page</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>cdb_dedup_event events[32];
+size_t count = 0;
+cdb_status s = cdb_dedup_query_events(&amp;db, from_ts, to_ts, events, 32, &amp;count);</code></pre>
+          </div>
+        </div>
+
+        <!-- cdb_dedup_sweep -->
+        <div class="api-func-card">
+          <div class="api-func-header">
+            <span class="api-func-name">cdb_dedup_sweep</span>
+            <span class="badge badge-delete">DELETE</span>
+          </div>
+          <p>Removes every index row whose canonical entry has no live <code>$dedup</code> link into it, and commits. Entries and logged events are untouched. A canonical entry that no duplicate has been linked to yet loses its row as well. <code>cdb_db_compact</code> does the same as part of its work.</p>
+          <pre><code>cdb_status cdb_dedup_sweep(struct cdb_db *db, uint64_t *reclaimed_chunks);</code></pre>
+          <table>
+            <thead>
+              <tr>
+                <th>Position</th>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Direction</th>
+                <th>Function &amp; Purpose</th>
+                <th>Options / Range</th>
+                <th>Memory Ownership</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="arg-pos">1st</span></td>
+                <td><code>db</code></td>
+                <td><code>struct cdb_db*</code></td>
+                <td><span class="dir-inout">[In/Out]</span></td>
+                <td>Open database handle.</td>
+                <td>Must be outside a transaction, with <code>cfg.catalog_work</code> and <code>cfg.catalog_page</code> set.</td>
+                <td>Caller owned.</td>
+              </tr>
+              <tr>
+                <td><span class="arg-pos">2nd</span></td>
+                <td><code>reclaimed_chunks</code></td>
+                <td><code>uint64_t*</code></td>
+                <td><span class="dir-out">[Out]</span></td>
+                <td>Receives the number of rows removed.</td>
+                <td>May be NULL.</td>
+                <td>Caller allocated.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p><strong>Returns:</strong> CDB_OK on success; CDB_E_STATE inside a transaction; CDB_E_BUSY if another process holds the baton; CDB_E_UNSUPPORTED without <code>cfg.catalog_page</code>.</p>
+          <div style="margin-top: 1rem;">
+            <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700;">C99 Usage Example:</span>
+            <pre><code>uint64_t removed = 0;
+cdb_status s = cdb_dedup_sweep(&amp;db, &amp;removed);</code></pre>
           </div>
         </div>
       </section>
