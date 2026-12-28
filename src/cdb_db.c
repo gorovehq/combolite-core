@@ -2087,6 +2087,38 @@ cdb_status cdb_db_open(cdb_db *db, const cdb_env *env, const char *base, const c
     return CDB_OK;
 }
 
+/* How long an open waits for another process to finish creating the archive, and
+ * the pause between looks: two small synced writes, so this is ample. */
+#define CREATE_WAIT_NS 3000000000
+#define CREATE_WAIT_STEP_NS 2000000
+
+/* Waits until the archive just opened has all its header slots. A new archive
+ * gets them one after another (cdb_header_create), and from its first commit on
+ * it never lacks one, so a file that ends sooner is being created right now or
+ * was left by a creator that crashed (#183). Going on too early would report a
+ * database that is about to exist as missing, or put this session's first commit
+ * in a slot the creator has yet to write.
+ *
+ * When the wait runs out the creator is taken to have crashed, and the caller
+ * opens what is there, as it always has: nothing (CDB_E_NOT_FOUND), or an empty
+ * database with one good slot. */
+static cdb_status await_created(cdb_db *db)
+{
+    const uint64_t last = (uint64_t)CDB_HEADER_SLOTS * CDB_HEADER_SLOT_SIZE - 1u;
+    int64_t waited;
+    uint8_t b;
+    cdb_status s;
+
+    for (waited = 0;; waited += CREATE_WAIT_STEP_NS) {
+        s = cdb_storage_read(&db->archive_st, last, &b, 1);
+        if (s != CDB_E_TRUNCATED)
+            return s;
+        if (db->env.ops->sleep == NULL || waited >= CREATE_WAIT_NS)
+            return CDB_OK;
+        db->env.ops->sleep(db->env.ctx, CREATE_WAIT_STEP_NS);
+    }
+}
+
 /* The body of cdb_db_open, after the configuration is copied and the slot
  * sets are set up: open or create the archive, join the coordinators, and
  * either recover and take a standing baton (when alone) or start in private
@@ -2148,7 +2180,8 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
      * to create the same new archive exactly one wins and every loser gets
      * CDB_E_EXISTS here. We fail closed on that (return, never fall through to
      * open-existing) so no creator ever proceeds into an archive another is
-     * still formatting (TOCTOU, CWE-367; issue #46). */
+     * still formatting (TOCTOU, CWE-367; issue #46). A process that finds the
+     * file already there waits for the creator to finish (await_created). */
     if ((s = env_exists(db, db->archive, &exists)) != CDB_OK)
         return s;
     if (!exists) {
@@ -2163,6 +2196,8 @@ static cdb_status open_db(cdb_db *db, const char *base, const cdb_db_config *cfg
             return s;
     } else {
         if ((s = env_open(db, db->archive, 0, &db->archive_st)) != CDB_OK)
+            return s;
+        if ((s = await_created(db)) != CDB_OK)
             return s;
         if ((s = cdb_pager_open(&db->pager, &db->archive_st, &cfg->pager)) != CDB_OK)
             return s;
