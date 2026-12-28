@@ -297,6 +297,9 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Fixed
 
+- **Waiting for the baton backs off instead of polling every 250 ms (#182).** The pauses start at the
+  settle interval (2 ms) and double up to a quarter heartbeat, so writers in several processes no longer
+  sit idle long after the baton was released.
 - **CMBQL statements take long text (`fix_facade-long-statements`).** A string literal over 509 bytes,
   or a document body over about 490, made the statement fail while it ran, after the statements before
   it in the same call were written. A literal may now be as long as the statement limit allows, and a
