@@ -339,6 +339,73 @@ static void test_baton_passes_on_release(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&b));
 }
 
+/* The holder in the two tests below: beats, and releases at `at`. */
+static struct {
+    cdb_coord *c;
+    int64_t at;
+    unsigned sleeps;
+} holder;
+
+static void hold_until(void *arg)
+{
+    (void)arg;
+    holder.sleeps++;
+    if (fe.mono_ns >= holder.at && cdb_coord_baton_held(holder.c))
+        (void)cdb_coord_baton_release(holder.c);
+    beat_others(NULL);
+}
+
+/* How long b waits for a baton that a holds for `held` ns. */
+static int64_t waited(int64_t held)
+{
+    static cdb_coord a, b;
+    int64_t t0, t;
+    int granted;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, join(&a));
+    beating[nbeating++] = &a;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, join(&b));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_baton_take(&a, 0, &granted));
+    TEST_ASSERT_TRUE(granted);
+    t0 = fe.mono_ns;
+    holder.c = &a;
+    holder.at = t0 + held;
+    holder.sleeps = 0;
+    cdb_faultenv_on_sleep(&fe, hold_until, NULL);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_baton_take(&b, 0, &granted));
+    TEST_ASSERT_TRUE(granted);
+    t = fe.mono_ns - t0;
+    cdb_faultenv_on_sleep(&fe, beat_others, NULL);
+    nbeating = 0;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&a));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_coord_leave(&b));
+    return t;
+}
+
+/* A baton held briefly is taken soon after its release (#182): the wait is in
+ * proportion to the hold, not a quarter heartbeat (250 ms) whatever it was. */
+static void test_baton_wait_follows_short_hold(void)
+{
+    static const int64_t ms[] = { 1, 5, 20, 60 };
+    unsigned i;
+    for (i = 0; i < sizeof ms / sizeof ms[0]; i++) {
+        int64_t held = ms[i] * 1000000;
+        int64_t t = waited(held);
+        TEST_ASSERT_TRUE(t >= held);
+        /* The last pause is about as long as all the ones before it; then come
+         * the settle intervals of the first pause and of the grant. */
+        TEST_ASSERT_TRUE_MESSAGE(t <= 2 * held + 3 * 2000000, "waited too long after the release");
+    }
+}
+
+/* A baton held for long is still asked for only every quarter heartbeat, so
+ * the waiter adds just the few short pauses at the start. */
+static void test_baton_wait_backs_off(void)
+{
+    int64_t t = waited(4 * (int64_t)SEC);
+    TEST_ASSERT_TRUE(t >= 4 * (int64_t)SEC && t <= 4 * (int64_t)SEC + SEC / 4 + SEC / 100);
+    TEST_ASSERT_TRUE_MESSAGE(holder.sleeps <= 16u + 10u, "polls a long hold too often");
+}
+
 /* Fallback: a holder that goes silent loses the baton once it is dead; when
  * it wakes, its guard and its fence both refuse further writes. */
 static void test_baton_dead_holder(void)
@@ -3068,6 +3135,8 @@ int main(void)
     RUN_TEST(test_two_then_primary_dies);
     RUN_TEST(test_baton_alone);
     RUN_TEST(test_baton_passes_on_release);
+    RUN_TEST(test_baton_wait_follows_short_hold);
+    RUN_TEST(test_baton_wait_backs_off);
     RUN_TEST(test_baton_dead_holder);
     RUN_TEST(test_baton_window_passes);
     RUN_TEST(test_baton_wait_cap);

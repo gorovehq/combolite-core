@@ -1898,8 +1898,17 @@ static int holder_outlasts(const cdb_coord *c, uint64_t deadline_us)
     return 0;
 }
 
+/* Waits for the baton (spec 5.9.8). The pauses between tries start at one settle
+ * interval and double up to a quarter heartbeat. Most holds last milliseconds
+ * (one commit's audit record, one reconciliation), so a fixed quarter heartbeat
+ * would leave the baton idle for far longer than it was held (#182). Doubling
+ * keeps the wait in proportion to the hold, and a long hold costs only a few
+ * more tries than before. */
 static cdb_status baton_take_body(cdb_coord *c, uint64_t x_total, int *granted)
 {
+    const int64_t longest =
+        c->cfg.beat_ns / 4 > c->cfg.settle_ns ? c->cfg.beat_ns / 4 : c->cfg.settle_ns;
+    int64_t pause = c->cfg.settle_ns;
     int64_t start = mono_now(c);
     uint64_t start_us = clock_us(c);
     cdb_status s;
@@ -1920,7 +1929,8 @@ static cdb_status baton_take_body(cdb_coord *c, uint64_t x_total, int *granted)
         if (!c->have_mono || mono_now(c) - start >= cap
             || holder_outlasts(c, start_us + (uint64_t)(cap / 1000)))
             return withdraw(c);
-        pause_for(c, c->cfg.beat_ns / 4 > c->cfg.settle_ns ? c->cfg.beat_ns / 4 : c->cfg.settle_ns);
+        pause_for(c, pause);
+        pause = pause < longest / 2 ? pause * 2 : longest;
         if ((s = beat_body(c, 0)) != CDB_OK)
             return s;
     }
