@@ -385,7 +385,7 @@ static int64_t waited(int64_t held)
  * proportion to the hold, not a quarter heartbeat (250 ms) whatever it was. */
 static void test_baton_wait_follows_short_hold(void)
 {
-    static const int64_t ms[] = { 1, 5, 20, 60 };
+    static const int64_t ms[] = {1, 5, 20, 60};
     unsigned i;
     for (i = 0; i < sizeof ms / sizeof ms[0]; i++) {
         int64_t held = ms[i] * 1000000;
