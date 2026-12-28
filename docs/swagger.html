@@ -5119,9 +5119,9 @@ cdb_status s = cdb_db_open(&amp;db, &amp;cfg);</code></pre>
           </div>
           <div class="op-body">
             <div class="c-signature">
-              cdb_status cdb_db_compact(cdb_db *db, size_t page_limit, size_t *pages_freed);
+              cdb_status cdb_db_compact(cdb_db *db, uint64_t max_moves, uint64_t *moved, uint64_t *reclaimed);
             </div>
-            <p style="margin-bottom: 0.75rem;"><strong>[UPDATE]</strong> Iterates across free-space freelists, migrates live B+Tree nodes and document revision chains to contiguous page ranges, frees abandoned overflow chains, and updates the catalog root page.</p>
+            <p style="margin-bottom: 0.75rem;"><strong>[UPDATE]</strong> Reconciles, reclaims the space of dropped stores, removes deduplication index rows that no live link refers to, moves live pages down into free space, and releases the free end of the file.</p>
             
             <div class="section-heading">Parameters &amp; Argument Positions</div>
             <table class="swagger-table">
@@ -5142,33 +5142,41 @@ cdb_status s = cdb_db_open(&amp;db, &amp;cfg);</code></pre>
                   <td><code>cdb_db*</code></td>
                   <td>[In/Out]</td>
                   <td>Open database handle.<br><small style="color: #6b7280;">Memory: Caller owned.</small></td>
-                  <td>Must be open and write-capable.</td>
+                  <td>Must be open, writable and outside a transaction.</td>
                 </tr>
                 <tr>
                   <td><span class="arg-pos-tag">2nd</span></td>
-                  <td><code>page_limit</code></td>
-                  <td><code>size_t</code></td>
+                  <td><code>max_moves</code></td>
+                  <td><code>uint64_t</code></td>
                   <td>[In]</td>
-                  <td>Maximum number of fragmented pages to process in this incremental invocation.<br><small style="color: #6b7280;">Memory: Passed by value.</small></td>
-                  <td>Pass 0 to compact until complete; or limit (e.g. 100) for time-sliced maintenance.</td>
+                  <td>Most pages to move in this call.<br><small style="color: #6b7280;">Memory: Passed by value.</small></td>
+                  <td>UINT64_MAX for a full compaction; a smaller number (e.g. 100) spreads the work over several calls; 0 moves no pages.</td>
                 </tr>
                 <tr>
                   <td><span class="arg-pos-tag">3rd</span></td>
-                  <td><code>pages_freed</code></td>
-                  <td><code>size_t*</code></td>
+                  <td><code>moved</code></td>
+                  <td><code>uint64_t*</code></td>
                   <td>[Out]</td>
-                  <td>Pointer to size_t receiving the number of pages reclaimed and returned to freelist.<br><small style="color: #6b7280;">Memory: Caller allocated.</small></td>
+                  <td>Receives the number of pages moved.<br><small style="color: #6b7280;">Memory: Caller allocated.</small></td>
+                  <td>Must not be NULL.</td>
+                </tr>
+                <tr>
+                  <td><span class="arg-pos-tag">4th</span></td>
+                  <td><code>reclaimed</code></td>
+                  <td><code>uint64_t*</code></td>
+                  <td>[Out]</td>
+                  <td>Receives the number of pages released from the end of the file.<br><small style="color: #6b7280;">Memory: Caller allocated.</small></td>
                   <td>Must not be NULL.</td>
                 </tr>
               </tbody>
             </table>
 
             <div class="section-heading">Responses &amp; Return Status</div>
-            <p style="font-size: 0.88rem;">CDB_OK on successful compaction; CDB_E_READ_ONLY if database is read-only.</p>
+            <p style="font-size: 0.88rem;">CDB_OK on success; CDB_E_STATE inside a transaction; CDB_E_BUSY if another process holds the baton.</p>
 
             <div class="section-heading">C99 Usage Example</div>
-            <pre style="background: #0b1120; color: #e2e8f0; padding: 0.75rem 1rem; border-radius: 4px; font-size: 0.82rem; font-family: monospace;"><code>size_t freed = 0;
-cdb_status s = cdb_db_compact(&amp;db, 256, &amp;freed);</code></pre>
+            <pre style="background: #0b1120; color: #e2e8f0; padding: 0.75rem 1rem; border-radius: 4px; font-size: 0.82rem; font-family: monospace;"><code>uint64_t moved = 0, reclaimed = 0;
+cdb_status s = cdb_db_compact(&amp;db, UINT64_MAX, &amp;moved, &amp;reclaimed);</code></pre>
           </div>
         </div>
 

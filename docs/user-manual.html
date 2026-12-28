@@ -341,6 +341,7 @@
         <li><a href="#procs-triggers">11. Stored Procedures &amp; Triggers</a></li>
         <li><a href="#crdt-guide">12. CRDT Peer Synchronization</a></li>
         <li><a href="#security-guide">13. Security, Enclaves &amp; Auditing</a></li>
+        <li><a href="#dedup-guide">14. Content Deduplication</a></li>
       </ul>
     </aside>
 
@@ -1316,6 +1317,120 @@ cdb_math_mat_mul(rot_x, 3, 3, rot_y, 3, combined);
 float det = 0.0f;
 cdb_math_mat_det(combined, 3, &amp;det);
 printf("Combined rotation determinant: %.2f (orthogonal: %s)\n", det, det == 1.0f ? "YES" : "NO");</code></pre>
+      </section>
+
+      <!-- Section 14: Content Deduplication -->
+      <section id="dedup-guide">
+        <h2>14. Content Deduplication</h2>
+        <p>
+          <code>combolite/cdb_dedup.h</code> finds entries with the same content and records which one is the canonical copy. It keeps an index from content hash to canonical entry, links each duplicate to that entry, and can log an event for every duplicate found.
+        </p>
+        <div class="alert important" style="margin-bottom: 1.5rem;">
+          <div class="alert-title">It records duplicates; it does not remove them</div>
+          <p>
+            Both copies stay stored in full, and the file does not shrink. Your application decides what to do with a duplicate. (Large blobs are different: writing the same blob twice within one encryption domain shares its pages automatically, without this API. See <a href="#blob-guide" style="color: var(--accent);">Streaming Large Blobs</a>.)
+          </p>
+        </div>
+
+        <h3>14.1 Finding and Linking Duplicates</h3>
+        <p>
+          Call <code>cdb_dedup_init(&amp;db)</code> once per database, outside a transaction. It creates the <code>$dedup</code> link type and does nothing if that already exists. Then, for each entry:
+        </p>
+        <pre><code>#include "combolite/cdb_dedup.h"
+
+/* Call inside a transaction, after cdb_dedup_init. Links `entry` to an earlier
+ * entry with the same text. If there is none, *is_new is set: call
+ * cdb_dedup_register(db, hash, self) once the transaction has committed. */
+static cdb_status dedup_entry(cdb_db *db, uint64_t store, uint64_t entry,
+                              const char *text, size_t len,
+                              char *scratch, size_t scratch_cap, /* at least len bytes */
+                              uint8_t hash[CDB_DEDUP_KEY_LEN], cdb_dedup_target *self,
+                              int *is_new)
+{
+    cdb_dedup_target canon;
+    size_t norm_len = 0;
+    int skipped = 0, found = 0;
+    cdb_status s;
+
+    *is_new = 0;
+    s = cdb_dedup_compute_hash_normalized(db, 0, text, len, scratch, scratch_cap,
+                                          CDB_DEDUP_MIN_CHUNK_BYTES, hash, &amp;norm_len, &amp;skipped);
+    if (s != CDB_OK || skipped) /* too short to be worth indexing */
+        return s;
+    self-&gt;store_id = store;
+    self-&gt;entry_id = entry;
+    self-&gt;raw_bytes = len;
+
+    if ((s = cdb_dedup_lookup(db, hash, &amp;canon, &amp;found)) != CDB_OK)
+        return s;
+    if (found &amp;&amp; canon.store_id == store &amp;&amp; canon.entry_id == entry)
+        return CDB_OK; /* already the canonical copy */
+    if (found) {
+        s = cdb_dedup_link(db, store, entry, canon.store_id, canon.entry_id);
+        if (s == CDB_E_EXISTS) /* linked by an earlier run */
+            return CDB_OK;
+        if (s != CDB_E_NOT_FOUND)
+            return s;
+        /* The canonical entry was deleted: this one takes its place. */
+    }
+    *is_new = 1;
+    return CDB_OK;
+}</code></pre>
+        <p>
+          Register a new canonical entry only <strong>after its transaction has committed</strong>. Index rows are not part of the transaction, so a row registered inside one that is later aborted stays behind and names an entry that does not exist.
+        </p>
+        <p>
+          A hash of normalized text matches texts that differ in whitespace, so a match does not mean the two are identical byte for byte. To compare exact bytes, use <code>cdb_dedup_compute_hash</code>.
+        </p>
+
+        <h3>14.2 Text Normalization and Paragraphs</h3>
+        <ul>
+          <li><strong><code>cdb_dedup_normalize_text</code></strong> trims the ends, turns CRLF and CR into LF, reduces runs of spaces and tabs to one space, and reduces two or more line breaks to one blank line. Letter case and Unicode forms are left alone.</li>
+          <li><strong><code>cdb_dedup_next_paragraph</code></strong> steps through a text one paragraph at a time, so a preface or license text shared by many documents is found even when the rest differs. A paragraph ends at an empty line. A line holding only spaces, or a line break written as a lone CR, does not end one; normalize the text first if it may contain either.</li>
+          <li><strong><code>CDB_DEDUP_MIN_CHUNK_BYTES</code></strong> (64) is the suggested minimum size. An index row holds 57 bytes before any link, so recording shorter pieces costs more than they could save. It applies only where you pass it as <code>min_bytes</code>.</li>
+        </ul>
+        <p>
+          The index and the links refer to whole entries. If you index paragraphs, a match tells you which entry contains the paragraph, not where in it.
+        </p>
+
+        <h3>14.3 Logging and Reading Events</h3>
+        <pre><code>cdb_dedup_event ev;
+memset(&amp;ev, 0, sizeof ev);
+ev.ts = now;            /* your clock, any unit, used consistently */
+ev.seq = ++event_seq;   /* the same (ts, seq) again replaces the event */
+memcpy(ev.hash, hash, CDB_DEDUP_KEY_LEN);
+ev.raw_bytes = len;
+ev.bytes_saved = len;   /* your figure; the engine only stores it */
+ev.source_store = store;
+ev.source_entry = entry;
+ev.target_entry = canon.entry_id;   /* from cdb_dedup_lookup */
+s = cdb_dedup_log_event(&amp;db, &amp;ev);
+
+/* Read events with from_ts &lt;= ts &lt; to_ts */
+cdb_dedup_event events[32];
+size_t count = 0;
+s = cdb_dedup_query_events(&amp;db, from_ts, to_ts, events, 32, &amp;count);</code></pre>
+        <p>
+          Events are never removed automatically.
+        </p>
+
+        <h3>14.4 Cleaning Up</h3>
+        <p>
+          <code>cdb_db_compact</code> and <code>cdb_dedup_sweep</code> remove every index row whose canonical entry has no live <code>$dedup</code> link pointing to it. The entries themselves are untouched. This includes canonical entries that no duplicate has been found for <em>yet</em>: after a compaction, register them again if you still want new entries compared with them.
+        </p>
+
+        <h3>14.5 Limits</h3>
+        <ul>
+          <li><strong>Public stores only.</strong> The index is not encrypted, so registering or logging an entry of an enclave store fails with <code>CDB_E_SECURITY</code>.</li>
+          <li><strong>The index is advisory.</strong> Rows become durable at the next reconcile or close. A crash before that, or a reconcile while another process has the database open, can lose recent ones. The cost is a missed duplicate or event, never content. Links are ordinary transactional links.</li>
+          <li><strong>Buffers.</strong> The index needs <code>cfg.catalog_work</code>; reading events and sweeping also need <code>cfg.catalog_page</code>.</li>
+        </ul>
+
+        <h3>14.6 Tools</h3>
+        <ul>
+          <li><strong><code>gutenfree dedup</code></strong> (in combolite-demo) scans a library of books and links duplicate passages and paragraphs. Its source is a complete example of this API.</li>
+          <li><strong>Combolite Studio</strong>: <strong>Tools &rarr; Compact &amp; Deduplicate&hellip;</strong> compacts the open database, which also cleans up the index, and shows the total <code>bytes_saved</code> from the event log. It does not search for new duplicates.</li>
+        </ul>
       </section>
 
     </main>

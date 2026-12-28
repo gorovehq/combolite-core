@@ -350,6 +350,7 @@
         <li><a href="#model-ts" class="subitem">4.4 Time Series & Bit Codecs</a></li>
         <li><a href="#model-links" class="subitem">4.5 Graph Links & Neurons</a></li>
         <li><a href="#model-blobs" class="subitem">4.6 Streaming Blobs</a></li>
+        <li><a href="#model-dedup" class="subitem">4.7 Content Deduplication</a></li>
         <li><a href="#query-engine">5. CMBQL Query Engine & VM</a></li>
         <li><a href="#crdt-p2p">6. CRDTs & Multi-Master Replication</a></li>
         <li><a href="#security-governance">7. Security, Crypto & Audit</a></li>
@@ -670,6 +671,19 @@
         <p>
           Arbitrary large binary objects are streamed chunk-by-chunk through <code>cdb_blob_writer</code>, bypassing memory limits by streaming directly into overflow page chains. Each blob is content-addressed by its cryptographic SHA-256 (or HMAC-SHA-256) digest, providing automated deduplication within encryption boundaries.
         </p>
+
+        <h3 id="model-dedup">4.7 Content Deduplication Index (Spec 1.6, 6.3; ADR-0041)</h3>
+        <p>
+          The deduplication index records which entries have the same content. It never rewrites or removes a duplicate; the application decides what to do with it.
+        </p>
+        <ul>
+          <li><strong>Hashing:</strong> SHA-256 for public content. For an open enclave the hash is HMAC-SHA-256 under the enclave's hash subkey, so nobody without the key can test for known content. Text can be normalized first, whole or per paragraph.</li>
+          <li><strong>One tree, two users:</strong> The rows live in the B+Tree at the catalog root's <code>dedup_root</code>, which the blob index also uses. Key length and first byte tell them apart: 40 bytes for a blob (domain, hash), 33 for a content hash (<code>0x01</code>, hash), 17 for an event (<code>0x02</code>, timestamp, sequence).</li>
+          <li><strong>Links:</strong> Each duplicate points to its canonical entry through a link of the type named <code>$dedup</code>. This is an ordinary N:M link type in the catalog, with an ID from the shared object counter. Deleting either entry tombstones the link.</li>
+          <li><strong>Sweep:</strong> <code>cdb_db_compact</code> takes the baton, reconciles, and then removes content-hash rows whose canonical entry has no live <code>$dedup</code> link into it. It works in batches of 32 on the stack. A row whose links cannot be read, for example because an enclave is closed, is kept.</li>
+          <li><strong>Advisory rows:</strong> Rows are written to pages, not journaled, so a crash before the next reconcile can lose recent ones. That costs a missed duplicate, never content. Links are journaled like any other link.</li>
+          <li><strong>Public stores only:</strong> The tree is not encrypted, so entries of enclave stores are refused with <code>CDB_E_SECURITY</code>.</li>
+        </ul>
       </section>
 
       <!-- Section 5 -->
