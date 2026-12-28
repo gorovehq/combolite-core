@@ -736,6 +736,9 @@ void cdb_db_unlock(cdb_db *db);
 /* Opens <base>.cdbarch, recovering if needed, and starts a session. If the
  * archive does not exist and create is non-NULL, a new database is created
  * with those settings; otherwise CDB_E_NOT_FOUND.
+ * CDB_E_EXISTS means another process created the archive at the same moment:
+ * call it again to open that one. An archive still being created is waited for,
+ * up to 3 s.
  * Other errors: CDB_E_INVALID_ARG for missing buffers or a path too long;
  * CDB_E_READ_ONLY for a file this build may only read (not supported yet);
  * CDB_E_CORRUPT when a journal marked in use is missing or had to be set

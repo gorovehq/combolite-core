@@ -272,6 +272,115 @@ static void test_create_race_single_winner(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&pa.db));
 }
 
+/* The bytes a creator writes: both header slots of a new archive (#183). */
+#define HEADER_BYTES ((size_t)CDB_HEADER_SLOTS * CDB_HEADER_SLOT_SIZE)
+static uint8_t image[HEADER_BYTES];
+static struct {
+    unsigned sleeps;
+    unsigned finish_at; /* the creator goes on after this many sleeps; 0: never */
+    size_t from;        /* bytes it had written before the other open began */
+    int finished;
+} creator;
+
+static void creator_writes(size_t from, size_t to)
+{
+    cdb_storage st;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, env.ops->open(env.ctx, DIR "/db.cdbarch", CDB_ENV_CREATE, &st));
+    if (to > from) {
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_storage_program(&st, from, image + from, to - from));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_storage_sync(&st));
+    }
+    cdb_storage_close(&st);
+}
+
+static void creator_goes_on(void *arg)
+{
+    (void)arg;
+    if (++creator.sleeps == creator.finish_at) {
+        creator_writes(creator.from, HEADER_BYTES);
+        creator.finished = 1;
+    }
+    tick_joined(NULL);
+}
+
+/* Leaves an archive whose creator has written only its first `from` bytes. */
+static void creator_stopped_after(size_t from, unsigned finish_at)
+{
+    static struct proc scratch;
+    cdb_pager_config pc;
+    cdb_storage st;
+    cdb_header h;
+    memset(&pc, 0, sizeof pc);
+    pc.arena = scratch.arena;
+    pc.arena_size = sizeof scratch.arena;
+    pc.nodes = scratch.nodes;
+    pc.node_cap = NODES;
+    pc.free_list = scratch.free_list;
+    pc.free_cap = sizeof scratch.free_list / sizeof scratch.free_list[0];
+    memset(&h, 0, sizeof h);
+    h.order = CDB_ORDER_LITTLE;
+    h.layout_flags = CDB_LAYOUT_ADDR64;
+    h.default_page_log2 = (uint8_t)PAGE_LOG2;
+    memcpy(h.db_id, db_id, 16);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, env.ops->open(env.ctx, DIR "/image", CDB_ENV_CREATE, &st));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_create(&scratch.db.pager, &st, &pc, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_storage_read(&st, 0, image, HEADER_BYTES));
+    cdb_storage_close(&st);
+    memset(&creator, 0, sizeof creator);
+    creator.from = from;
+    creator.finish_at = finish_at;
+    creator_writes(0, from);
+    cdb_faultenv_on_sleep(&sh.fe, creator_goes_on, NULL);
+}
+
+/* An open that finds the file before the creator wrote any of it waits for the
+ * creator, instead of reporting that there is no database. */
+static void test_open_waits_for_empty_archive(void)
+{
+    creator_stopped_after(0, 5);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&pa, 0));
+    TEST_ASSERT_TRUE(creator.finished);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&pa.db));
+}
+
+/* An open that finds only the first header slot must wait too. If it went on,
+ * its first commit would go to the second slot, which the creator then
+ * overwrites, and the database could then not be opened again. */
+static void test_open_does_not_race_second_slot(void)
+{
+    creator_stopped_after(CDB_HEADER_SLOT_SIZE, 5);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&pa, 0));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&pa.db, CDB_DURABILITY_FULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&pa.db, 1, 7, CDB_OP_REPLACE, "kept", 4));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&pa.db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&pa.db));
+    if (!creator.finished) /* the creator only gets to its second slot now */
+        creator_writes(creator.from, HEADER_BYTES);
+    memset(&pa.db, 0, sizeof pa.db);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&pa, 0));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("kept", value_of(&pa, 7), "a committed value was lost (#183)");
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&pa.db));
+}
+
+/* A creator that crashed never goes on: the wait ends, and the open returns
+ * what it always has. Without any header there is no database; with one slot,
+ * which is all a crash between the two leaves, the database is empty and sound. */
+static void test_open_after_crashed_create(void)
+{
+    int64_t t0;
+    creator_stopped_after(0, 0);
+    t0 = sh.fe.mono_ns;
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, open_proc(&pa, 0));
+    TEST_ASSERT_TRUE(creator.sleeps > 0 && sh.fe.mono_ns - t0 <= 5 * (int64_t)1000000000);
+
+    init_env();
+    creator_stopped_after(CDB_HEADER_SLOT_SIZE, 0);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&pa, 0));
+    TEST_ASSERT_TRUE(creator.sleeps > 0);
+    TEST_ASSERT_EQUAL_STRING("", value_of(&pa, 7));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&pa.db));
+}
+
 /* AC6/FR5: with no race, a normal create then a normal reopen (open-existing
  * path) is unchanged by the exclusive-create claim. */
 static void test_open_existing_preserved(void)
@@ -313,6 +422,9 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_create_race_single_winner);
+    RUN_TEST(test_open_waits_for_empty_archive);
+    RUN_TEST(test_open_does_not_race_second_slot);
+    RUN_TEST(test_open_after_crashed_create);
     RUN_TEST(test_open_existing_preserved);
     RUN_TEST(test_env_exclusive_create_primitive);
     return UNITY_END();

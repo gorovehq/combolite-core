@@ -297,6 +297,9 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Fixed
 
+- **Opening a database while another process creates it (#183).** `cdb_db_open` now waits, up to 3 s,
+  until the new archive's header is complete. Before, it could return `CDB_E_NOT_FOUND`, or commit to a
+  header slot that the creator then overwrote, which left the database unopenable (`CDB_E_CORRUPT`).
 - **CMBQL statements take long text (`fix_facade-long-statements`).** A string literal over 509 bytes,
   or a document body over about 490, made the statement fail while it ran, after the statements before
   it in the same call were written. A literal may now be as long as the statement limit allows, and a
