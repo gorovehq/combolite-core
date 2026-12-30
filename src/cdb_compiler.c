@@ -2829,6 +2829,31 @@ static cdb_status proc_parse_val_to_reg(proc_compiler *pc, cdb_proc_writer *pw, 
 
     if (tok.kind == CDB_TOK_PARAM) {
         cdb_lexer_next(&pc->lex, &tok);
+        /* #188: a positional $N (all digits) loads param N directly from the
+         * bound params (CDB_BC_LOAD_PARAM), independent of register layout. A
+         * named $foo still binds through a named-variable register. Before this,
+         * a positional $N mapped to a fresh named-var register that the VM's
+         * param pre-load (which fills regs[0..n-1] by index) never reached once
+         * the statement had already allocated temp registers, so the value
+         * silently read back NULL. */
+        {
+            const char *pname = tok.start + 1; /* skip '$' */
+            size_t pnlen = (tok.len > 0u) ? (size_t)(tok.len - 1u) : 0u;
+            int all_digits = (pnlen > 0u);
+            size_t di;
+            for (di = 0u; di < pnlen; ++di) {
+                if (pname[di] < '0' || pname[di] > '9') {
+                    all_digits = 0;
+                    break;
+                }
+            }
+            if (all_digits) {
+                unsigned long idx = strtoul(pname, NULL, 10);
+                if (idx > 255ul)
+                    return CDB_E_INVALID_ARG;
+                return cdb_proc_write_load_param(pw, dst_reg, (uint8_t)idx);
+            }
+        }
         uint8_t src_reg = proc_get_or_alloc_var(pc, tok.start, (size_t)tok.len);
         cdb_proc_write_move(pw, dst_reg, src_reg);
         return CDB_OK;
@@ -4324,6 +4349,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             mut_op = CDB_MUT_TABLE_INSERT;
         else if (proc_match_str(pc, "VECTORS") || proc_match_str(pc, "VECTOR"))
             mut_op = CDB_MUT_VEC_INSERT;
+        else if (proc_match_str(pc, "POOL"))
+            mut_op = CDB_MUT_DOC_INSERT_NAMED; /* #188 / ADR-0042: named doc insert */
 
         uint8_t r_store = proc_alloc_temp_reg(pc);
         uint8_t r_data = proc_alloc_temp_reg(pc);
@@ -4346,6 +4373,89 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         } else {
             if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
                 return CDB_E_INVALID_ARG;
+            /* #188 / ADR-0042: typed document literal for a pool:
+             *   INSERT INTO POOL <store> { name: value, ... }
+             * Each field name becomes a string constant; the proc VM resolves
+             * it to a field-id via the pool's field dictionary (registering a
+             * new name) so the field is projectable by Field("name")
+             * (CDB_MUT_DOC_INSERT_NAMED). Args: [store, name0, val0, ...]. */
+            if (mut_op == CDB_MUT_DOC_INSERT_NAMED) {
+                uint8_t doc_args[1u + 2u * CDB_PROC_MAX_INSERT_COLS];
+                const char *seen_name[CDB_PROC_MAX_INSERT_COLS];
+                size_t seen_len[CDB_PROC_MAX_INSERT_COLS];
+                uint8_t nf = 0u;
+                cdb_token pk;
+                if (proc_expect(pc, CDB_TOK_LBRACE, "Expected '{'", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+                /* Reclaim the unused r_data/r_sum temps for name/value regs. */
+                pc->next_reg = (uint8_t)(r_store + 1u);
+                doc_args[0] = r_store;
+                /* An empty document literal {} is rejected fail-closed: a
+                 * document insert must carry at least one named field. */
+                if (cdb_lexer_peek(&pc->lex, &pk) == CDB_OK && pk.kind == CDB_TOK_RBRACE) {
+                    proc_set_err(pc, "Empty document literal");
+                    return CDB_E_INVALID_ARG;
+                }
+                for (;;) {
+                    cdb_token ntok;
+                    uint8_t enc[256];
+                    size_t elen;
+                    uint8_t r_name, r_val;
+                    if (nf >= CDB_PROC_MAX_INSERT_COLS) {
+                        proc_set_err(pc, "Too many fields in INSERT");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    if (proc_expect(pc, CDB_TOK_IDENT, "Expected field name", &ntok) != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    /* Reject a duplicate field name fail-closed (deterministic at
+                     * compile time; a document object cannot carry two fields of
+                     * the same name). */
+                    {
+                        uint8_t si;
+                        for (si = 0u; si < nf; si++) {
+                            if (seen_len[si] == (size_t)ntok.len
+                                && memcmp(seen_name[si], ntok.start, (size_t)ntok.len) == 0) {
+                                proc_set_err(pc, "Duplicate field name in document literal");
+                                return CDB_E_INVALID_ARG;
+                            }
+                        }
+                        seen_name[nf] = ntok.start;
+                        seen_len[nf] = (size_t)ntok.len;
+                    }
+                    elen = encode_string_val(ntok.start, (size_t)ntok.len, enc, sizeof(enc));
+                    if (elen == 0u) {
+                        proc_set_err(pc, "Field name too long");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    if (proc_expect(pc, CDB_TOK_COLON, "Expected ':'", NULL) != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    if (pc->next_reg >= CDB_PROC_MAX_REGISTERS) {
+                        proc_set_err(pc, "INSERT exceeds register budget");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    r_name = proc_alloc_temp_reg(pc);
+                    cdb_proc_write_load_const(pw, r_name, enc, elen);
+                    if (pc->next_reg >= CDB_PROC_MAX_REGISTERS) {
+                        proc_set_err(pc, "INSERT exceeds register budget");
+                        return CDB_E_INVALID_ARG;
+                    }
+                    r_val = proc_alloc_temp_reg(pc);
+                    if (proc_require_val(pc, pw, r_val, "Expected value") != CDB_OK)
+                        return CDB_E_INVALID_ARG;
+                    doc_args[1u + 2u * nf] = r_name;
+                    doc_args[2u + 2u * nf] = r_val;
+                    nf++;
+                    if (proc_match(pc, CDB_TOK_COMMA, NULL))
+                        continue;
+                    break;
+                }
+                if (proc_expect(pc, CDB_TOK_RBRACE, "Expected '}'", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+                cdb_proc_write_call_mutation_ex(pw, out_reg, mut_op,
+                                                (uint8_t)(1u + 2u * (unsigned)nf), doc_args);
+                pc->next_reg = base_reg;
+                return CDB_OK;
+            }
             /* ADR-0040 / #166: typed col-list / VALUES form for a table:
              *   INSERT INTO TABLE <store> (col, ...) VALUES (val, ...)
              * Each column name becomes a string constant; the proc VM resolves

@@ -300,6 +300,7 @@ static int mut_needs_tx(uint8_t op)
     case CDB_MUT_DOC_DELETE:
     case CDB_MUT_TABLE_INSERT:
     case CDB_MUT_TABLE_INSERT_COLS:
+    case CDB_MUT_DOC_INSERT_NAMED:
     case CDB_MUT_TABLE_UPDATE:
     case CDB_MUT_TABLE_DELETE:
     case CDB_MUT_LINK_ADD:
@@ -366,6 +367,161 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (st == CDB_OK && out_val) {
             cdb_eval_make_int(out_val, (int64_t)entry);
         }
+        break;
+    }
+
+    case CDB_MUT_DOC_INSERT_NAMED: {
+        /* #188 / ADR-0042: INSERT INTO POOL <store> { name: value, ... }.
+         * Args: [store, name0, val0, name1, val1, ...] -> argc = 1 + 2*nf.
+         * Resolve each field name to a field-id via the pool's field dictionary
+         * (registering a new name, unlike the table form's existing-only
+         * lookup), sort by field-id (canonical encoding needs strictly
+         * increasing field-ids), build the document object, and insert. Named
+         * fields are projectable by Field("name"); the bare document insert
+         * (CDB_MUT_DOC_INSERT) wraps its value in an unnamed field and is not. */
+        uint64_t store = 0, entry = 0;
+        uint8_t nf, i, j;
+        struct {
+            uint64_t fid;
+            uint8_t vreg;
+        } flds[CDB_PROC_MAX_INSERT_COLS];
+        uint8_t obj_stack[PROC_BODY_BUF];
+        uint8_t *obj_buf = obj_stack;
+        size_t obj_cap = sizeof(obj_stack);
+        void *heap_buf = NULL;
+        cdb_value_writer vw;
+
+        if (argc < 1u || (((unsigned)argc - 1u) & 1u) != 0u) {
+            st = CDB_E_INVALID_ARG;
+            break;
+        }
+        nf = (uint8_t)(((unsigned)argc - 1u) / 2u);
+        if (nf == 0u || nf > CDB_PROC_MAX_INSERT_COLS) {
+            st = CDB_E_INVALID_ARG;
+            break;
+        }
+        st = resolve_store_id(vm->db, &vm->regs[args[0]], &store);
+        if (st != CDB_OK)
+            break;
+        /* Resolve/register each field name. cdb_catalog_field_id adds a new name
+         * (schemaless document pool), unlike cdb_table_column_id. */
+        for (i = 0u; i < nf; i++) {
+            const char *nm = NULL;
+            size_t nlen = 0u;
+            reg_get_str(&vm->regs[args[1u + 2u * (unsigned)i]], &nm, &nlen);
+            st = cdb_catalog_field_id(&vm->db->catalog, store, nm, nlen, &flds[i].fid);
+            if (st != CDB_OK)
+                break;
+            flds[i].vreg = args[2u + 2u * (unsigned)i];
+        }
+        if (st != CDB_OK)
+            break;
+        /* Insertion sort by field-id (nf small + bounded). */
+        for (i = 1u; i < nf; i++) {
+            uint64_t kf = flds[i].fid;
+            uint8_t kv = flds[i].vreg;
+            j = i;
+            while (j > 0u && flds[j - 1u].fid > kf) {
+                flds[j] = flds[j - 1u];
+                j--;
+            }
+            flds[j].fid = kf;
+            flds[j].vreg = kv;
+        }
+        for (i = 1u; i < nf; i++) {
+            if (flds[i].fid == flds[i - 1u].fid) {
+                st = CDB_E_INVALID_ARG; /* duplicate field name */
+                break;
+            }
+        }
+        if (st != CDB_OK)
+            break;
+        /* Size the object buffer. Most documents fit the stack buffer; a large
+         * body (ADR text, #188) grows into query working memory on the host
+         * profile (env allocator, bounded by cfg.query_mem), so there is no
+         * small fixed cap on a document's size. With no allocator (mcu profile)
+         * or past the budget it fails closed with CDB_E_OUT_OF_BUDGET rather
+         * than truncating. The bound over-estimates (value bytes + per-field
+         * directory + tag overhead). */
+        {
+            size_t need = 32u;
+            for (i = 0u; i < nf; i++) {
+                const cdb_value *vv = &vm->regs[flds[i].vreg];
+                need += 12u;
+                if (vv->type == CDB_TYPE_STRING || vv->type == CDB_TYPE_BINARY)
+                    need += vv->payload_len + 12u;
+                else if (vv->start != NULL && vv->encoded_len > 0u)
+                    need += vv->encoded_len + 4u;
+                else
+                    need += 24u;
+            }
+            if (need > obj_cap) {
+                const cdb_env_ops *ops = vm->db->env.ops;
+                size_t budget =
+                    vm->db->cfg.query_mem != 0 ? vm->db->cfg.query_mem : CDB_QUERY_MEM_DEFAULT;
+                if (ops == NULL || ops->alloc == NULL || ops->free == NULL || need > budget) {
+                    st = CDB_E_OUT_OF_BUDGET;
+                    break;
+                }
+                heap_buf = ops->alloc(vm->db->env.ctx, need);
+                if (heap_buf == NULL) {
+                    st = CDB_E_OUT_OF_BUDGET;
+                    break;
+                }
+                obj_buf = (uint8_t *)heap_buf;
+                obj_cap = need;
+            }
+        }
+        cdb_value_writer_init(&vw, obj_buf, obj_cap, vm->order, CDB_DECIMAL_COMPACT);
+        st = cdb_value_begin_object(&vw);
+        for (i = 0u; i < nf && st == CDB_OK; i++) {
+            const cdb_value *vv = &vm->regs[flds[i].vreg];
+            st = cdb_value_field(&vw, flds[i].fid);
+            if (st != CDB_OK)
+                break;
+            switch (vv->type) {
+            case CDB_TYPE_STRING:
+                st = cdb_value_write_string(&vw, (const char *)vv->payload, vv->payload_len);
+                break;
+            case CDB_TYPE_BINARY:
+                st = cdb_value_write_binary(&vw, vv->payload, vv->payload_len);
+                break;
+            case CDB_TYPE_INT:
+                st = cdb_value_write_int(&vw, vv->as.i64);
+                break;
+            case CDB_TYPE_F64:
+                st = cdb_value_write_f64(&vw, vv->as.f64);
+                break;
+            case CDB_TYPE_F32:
+                st = cdb_value_write_f32(&vw, vv->as.f32);
+                break;
+            case CDB_TYPE_BOOL:
+                st = cdb_value_write_bool(&vw, vv->as.boolean);
+                break;
+            case CDB_TYPE_NULL:
+                st = cdb_value_write_null(&vw);
+                break;
+            default:
+                /* A literal/bound-param carrying encoded bytes (decimal, array,
+                 * nested object) is written verbatim; any other computed value
+                 * fails closed. */
+                if (vv->start != NULL && vv->encoded_len > 0u)
+                    st = cdb_value_write_encoded(&vw, vv->start, vv->encoded_len);
+                else
+                    st = CDB_E_UNSUPPORTED;
+                break;
+            }
+        }
+        if (st == CDB_OK)
+            st = cdb_value_end_object(&vw);
+        if (st == CDB_OK)
+            st = cdb_doc_insert(vm->db, store, NULL, 0, obj_buf, cdb_value_writer_len(&vw), &entry);
+        /* Single exit after the heap buffer may have been taken: free on every
+         * path (build error, insert error, or success) so no path leaks it. */
+        if (heap_buf != NULL)
+            vm->db->env.ops->free(vm->db->env.ctx, heap_buf);
+        if (st == CDB_OK && out_val)
+            cdb_eval_make_int(out_val, (int64_t)entry);
         break;
     }
 
