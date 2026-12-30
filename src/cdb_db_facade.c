@@ -26,6 +26,7 @@
 #include "cdb_table.h"    /* cdb_table_buffers_size; F2: cdb_table_create / cdb_table_def */
 #include "cdb_ts.h"       /* cdb_ts_work_size */
 #include "cdb_vec.h"      /* F2 (ADR-0039): cdb_vec_create / cdb_vec_config (typed vector) */
+#include "cdb_link.h"     /* ADR-0044 (#194): cdb_link_define_type / cdb_link_find_type */
 
 /* ------------------------------------------------------------- bounds */
 
@@ -990,4 +991,76 @@ cdb_status cdb_conn_create_vector(cdb_conn *c, const char *name, size_t len,
 
     /* Commits immediately; the engine rejects being inside a transaction. */
     return cdb_vec_create(&c->db, name, len, &icfg, id);
+}
+
+cdb_status cdb_conn_create_link_type(cdb_conn *c, const char *name, size_t len,
+                                     cdb_conn_link_cardinality card, int enforced,
+                                     cdb_conn_link_on_delete on_delete, uint64_t *type)
+{
+    unsigned icard;
+    unsigned iondelete;
+
+    if (type != NULL) {
+        *type = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0 || type == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (enforced != 0 && enforced != 1) {
+        return CDB_E_INVALID_ARG; /* bounded, fail-closed */
+    }
+    switch (card) {
+    case CDB_CONN_LINK_CARD_1_1:
+        icard = CDB_CARD_1_1;
+        break;
+    case CDB_CONN_LINK_CARD_1_N:
+        icard = CDB_CARD_1_N;
+        break;
+    case CDB_CONN_LINK_CARD_N_M:
+        icard = CDB_CARD_N_M;
+        break;
+    default:
+        return CDB_E_INVALID_ARG; /* unknown cardinality: fail-closed */
+    }
+    switch (on_delete) {
+    case CDB_CONN_LINK_ON_DELETE_TOMBSTONE:
+        iondelete = CDB_LINK_ON_DELETE_TOMBSTONE;
+        break;
+    case CDB_CONN_LINK_ON_DELETE_CASCADE:
+        iondelete = CDB_LINK_ON_DELETE_CASCADE;
+        break;
+    case CDB_CONN_LINK_ON_DELETE_REFUSE:
+        iondelete = CDB_LINK_ON_DELETE_REFUSE;
+        break;
+    default:
+        return CDB_E_INVALID_ARG; /* unknown on-delete policy: fail-closed */
+    }
+
+    /* Takes the db lock and commits immediately (catalog write); the engine
+     * rejects being inside a transaction. */
+    return cdb_link_define_type(&c->db, name, len, icard, enforced, iondelete, type);
+}
+
+cdb_status cdb_conn_link_type_id(cdb_conn *c, const char *name, size_t len, uint64_t *type)
+{
+    cdb_status st;
+    int found = 0;
+
+    if (type != NULL) {
+        *type = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0 || type == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+
+    st = cdb_link_find_type(&c->db, name, len, type, &found);
+    if (st != CDB_OK) {
+        *type = 0;
+        return st;
+    }
+    if (!found) {
+        *type = 0;
+        return CDB_E_NOT_FOUND; /* fail-closed: no such type */
+    }
+    return CDB_OK;
 }
