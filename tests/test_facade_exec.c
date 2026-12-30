@@ -454,6 +454,63 @@ static void test_create_link_type(void)
     close_c(c);
 }
 
+/* ---- #196: a CMBQL `traverse` pipe after a SELECT ... FROM reads the $links
+ * graph back through the facade. Before the fix, `SELECT ... FROM Scan(s) |
+ * traverse(...)` dropped the trailing pipe (the SELECT production never consumed
+ * it), so the query returned the Scan's SEED rows instead of the reached
+ * neighbours. Here people entry 1 supersedes entry 2; a forward one-hop traverse
+ * from entry 1 must reach entry 2 (id == 2), not return the seed (id == 1).
+ *
+ * Under CDB_FACADE_EXEC_CHAOS the LINK mutation is skipped, so no edge exists and
+ * the traverse reaches nothing (0 rows) -> the binary fails -> the WILL_FAIL chaos
+ * variant passes, proving the edge + traversal are really exercised. ---- */
+static void test_facade_traverse_readback(void)
+{
+    cdb_conn *c = open_c();
+    uint64_t store = 0;
+    uint64_t t = 0;
+    cdb_query_error err;
+    char sql[160];
+    int64_t reached[4];
+    int n = 0;
+    const char *i1 = "INSERT INTO TABLE \"people\" (id, name) VALUES (1, \"A\");";
+    const char *i2 = "INSERT INTO TABLE \"people\" (id, name) VALUES (2, \"B\");";
+    memset(&err, 0, sizeof err);
+    make_people(c, &store);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, i1, strlen(i1), NULL, 0, &err),
+                                  err.message);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, i2, strlen(i2), NULL, 0, &err),
+                                  err.message);
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_create_link_type(c, "supersedes", 10, CDB_CONN_LINK_CARD_N_M, 0,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t));
+    snprintf(sql, sizeof sql, "LINK %llu FROM %llu:1 TO %llu:2;", (unsigned long long)t,
+             (unsigned long long)store, (unsigned long long)store);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                  err.message);
+
+    {
+        int64_t depth[4];
+        int dn = 0;
+        /* $entry_id of the reached neighbour: seed entry 1, one fwd hop over
+         * supersedes reaches entry 2. */
+        query_ints(c,
+                   "SELECT Field(\"$entry_id\") FROM Scan(\"people\") WHERE id == 1 "
+                   "| traverse(link: \"supersedes\", dir: \"fwd\", min: 1, max: 1)",
+                   reached, (int)(sizeof reached / sizeof reached[0]), &n);
+        TEST_ASSERT_EQUAL_INT(1, n);
+        TEST_ASSERT_EQUAL_INT64(2, reached[0]);
+        /* $depth is the shortest hop (1), no longer unpopulated (#196). */
+        query_ints(c,
+                   "SELECT Field(\"$depth\") FROM Scan(\"people\") WHERE id == 1 "
+                   "| traverse(link: \"supersedes\", dir: \"fwd\", min: 1, max: 1)",
+                   depth, (int)(sizeof depth / sizeof depth[0]), &dn);
+        TEST_ASSERT_EQUAL_INT(1, dn);
+        TEST_ASSERT_EQUAL_INT64(1, depth[0]);
+    }
+    close_c(c);
+}
+
 /* ---- fail-closed: the facade link-type fns reject bad args and a NULL/missing
  * type, leaving the out-param 0. ---- */
 static void test_create_link_type_failclosed(void)
@@ -715,6 +772,7 @@ int main(void)
     RUN_TEST(test_create_vector);
     RUN_TEST(test_create_link_type);
     RUN_TEST(test_create_link_type_failclosed);
+    RUN_TEST(test_facade_traverse_readback);
     RUN_TEST(test_exec_failclosed);
     RUN_TEST(test_exec_long_statements);
     RUN_TEST(test_exec_bad_optional_literal);
