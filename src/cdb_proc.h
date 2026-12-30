@@ -100,9 +100,19 @@ typedef struct cdb_proc_savepoint {
  * name to its existing field-id, sorts by field-id (canonical encoding),
  * builds the row, and calls cdb_table_insert. A data mutation. */
 #define CDB_MUT_TABLE_INSERT_COLS 0x28u
+/* #188 / ADR-0042: typed-document INSERT INTO POOL <store> { name: value, ... }.
+ * Args are [store, name0, val0, name1, val1, ...]; the handler resolves each
+ * field name to its field-id via the pool's field dictionary (registering a new
+ * name, unlike the table form's existing-only lookup), sorts by field-id
+ * (canonical encoding), builds the document object, and calls cdb_doc_insert.
+ * Named fields are projectable by Field("name"); the legacy bare document
+ * insert wraps its value in an unnamed field (field 1) and is not. A data
+ * mutation. */
+#define CDB_MUT_DOC_INSERT_NAMED 0x29u
 
 /* ADR-0040: max columns in one typed-table col-list INSERT. Bounds the
- * compiler's register use (1 + 2*N registers) and the VM's working array. */
+ * compiler's register use (1 + 2*N registers) and the VM's working array.
+ * ADR-0042 reuses it for the document POOL field count. */
 #define CDB_PROC_MAX_INSERT_COLS 32u
 
 /* Virtual machine context */
