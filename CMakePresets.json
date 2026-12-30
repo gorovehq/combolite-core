@@ -9,10 +9,10 @@
     {
       "name": "cuda",
       "hidden": true,
-      "description": "The CUDA accelerator, for RTX 20 to 50 series (sm_75, 86, 89, 120) plus PTX for newer cards. nvcc must be on PATH (/usr/local/cuda/bin).",
+      "description": "The CUDA accelerator, for Pascal (GTX 10 series, sm_61) and RTX 20 to 50 series (sm_75, 86, 89, 120), plus PTX for newer cards. nvcc must be on PATH (/usr/local/cuda/bin).",
       "cacheVariables": {
         "CDB_ACCEL_CUDA": "ON",
-        "CMAKE_CUDA_ARCHITECTURES": "75-real;86-real;89-real;120"
+        "CMAKE_CUDA_ARCHITECTURES": "61-real;75-real;86-real;89-real;120"
       }
     },
     {
