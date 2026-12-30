@@ -2272,6 +2272,14 @@ static ast_node *parse_query(compiler_ctx *ctx)
             cur = fn;
         }
 
+        /* A trailing pipeline (| stage ...) applies to the FROM source before
+         * projection, so e.g. `SELECT c FROM Scan(s) | traverse(...)` projects the
+         * reached rows, not the Scan seeds (combolite-core#196). parse_pipeline is a
+         * no-op when no `| stage` follows, so plain SELECT queries are unchanged. */
+        cur = parse_pipeline(ctx, cur);
+        if (!cur)
+            return NULL;
+
         /* Check for SORT / ORDER BY */
         if (match(ctx, CDB_TOK_KW_ORDER, NULL) || match(ctx, CDB_TOK_KW_SORT, NULL)) {
             expect(ctx, CDB_TOK_KW_BY, "Expected BY after ORDER/SORT", NULL);
