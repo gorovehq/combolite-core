@@ -159,17 +159,28 @@ cdb_status cdb_hostfile_open(cdb_hostfile *hf, const char *path, unsigned flags,
         oflags |= O_EXCL;
     oflags |= O_CLOEXEC;
 
-    do {
-        hf->fd = open(path, oflags, S_IRUSR | S_IWUSR);
-    } while (hf->fd < 0 && errno == EINTR);
-    if (hf->fd < 0) {
-        /* O_EXCL turns a pre-existing file into EEXIST: report it as the
-         * typed "already claimed" status the create path relies on. */
-        if ((flags & CDB_HOSTFILE_EXCL) && errno == EEXIST)
-            return CDB_E_EXISTS;
-        return hf_errno_status();
+    /* Open into a local fd and publish it to hf->fd with a release store: the
+     * host-env slot table (cdb_hostenv claim_slot) reads this field with an
+     * acquire load from another thread when a slot is reused (the heartbeat
+     * responder opens files while an application thread claims slots), and
+     * hf_close clears it with a release store. A plain write here would be a
+     * data race with those atomic readers on reuse, torn into a bogus fd
+     * (db-combolite#191). */
+    {
+        int fd;
+        do {
+            fd = open(path, oflags, S_IRUSR | S_IWUSR);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            /* O_EXCL turns a pre-existing file into EEXIST: report it as the
+             * typed "already claimed" status the create path relies on. */
+            if ((flags & CDB_HOSTFILE_EXCL) && errno == EEXIST)
+                return CDB_E_EXISTS;
+            return hf_errno_status();
+        }
+        hf->flags = flags;
+        __atomic_store_n(&hf->fd, fd, __ATOMIC_RELEASE);
     }
-    hf->flags = flags;
     out->ops = &hostfile_ops;
     out->ctx = hf;
     return CDB_OK;
