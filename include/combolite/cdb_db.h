@@ -47,11 +47,13 @@ extern "C" {
  * time comparisons (e.g. #if CDB_ABI_VERSION >= 10100). Pair it with the
  * runtime cdb_abi_version() below to detect a compile-vs-link skew. */
 #define CDB_ABI_VERSION_MAJOR 0
-/* MINOR bumped 2 -> 3 for the additive F2 authoring surface (ADR-0039): every F0
- * and F1 symbol, signature and struct is byte-for-byte unchanged; only new
- * symbols and new public mirror structs are added, so the change is additive
- * within major 0. (It was bumped 1 -> 2 for the F1 query surface, ADR-0018.) */
-#define CDB_ABI_VERSION_MINOR 3
+/* MINOR bumped 3 -> 4 for the additive link-type authoring surface (ADR-0044,
+ * db-combolite#194): cdb_conn_create_link_type / cdb_conn_link_type_id plus their
+ * public mirror enums are new symbols only; every prior symbol, signature and
+ * struct is byte-for-byte unchanged, so the change is additive within major 0.
+ * (2 -> 3 was the F2 authoring surface, ADR-0039; 1 -> 2 the F1 query surface,
+ * ADR-0018.) */
+#define CDB_ABI_VERSION_MINOR 4
 #define CDB_ABI_VERSION_PATCH 0
 #define CDB_ABI_VERSION \
     ((CDB_ABI_VERSION_MAJOR * 10000) + (CDB_ABI_VERSION_MINOR * 100) + CDB_ABI_VERSION_PATCH)
@@ -341,6 +343,49 @@ typedef struct cdb_conn_vec_config {
  * error *id is left 0. */
 cdb_status cdb_conn_create_vector(cdb_conn *c, const char *name, size_t len,
                                   const cdb_conn_vec_config *cfg, uint64_t *id);
+
+/* Cardinality of a link type (public mirror; maps 1:1 without exposing the
+ * engine's constants). */
+typedef enum cdb_conn_link_cardinality {
+    CDB_CONN_LINK_CARD_1_1 = 1, /* at most one target per source and vice versa */
+    CDB_CONN_LINK_CARD_1_N = 2, /* one source to many targets */
+    CDB_CONN_LINK_CARD_N_M = 3  /* many to many */
+} cdb_conn_link_cardinality;
+
+/* What happens to an edge of this type when an endpoint entry is deleted (public
+ * mirror). */
+typedef enum cdb_conn_link_on_delete {
+    CDB_CONN_LINK_ON_DELETE_TOMBSTONE = 0, /* mark the edge tombstoned (default) */
+    CDB_CONN_LINK_ON_DELETE_CASCADE = 1,   /* delete the edge */
+    CDB_CONN_LINK_ON_DELETE_REFUSE = 2     /* refuse to delete while edges exist */
+} cdb_conn_link_on_delete;
+
+/* Defines a link type (a catalog object naming a relation for the graph/$links
+ * model) and writes its engine-assigned id to *type. Commits immediately, so it
+ * MUST NOT be called inside a transaction. A link type has no id-returning CMBQL
+ * form -- cdb_conn_exec("CREATE LINK TYPE ...") creates one but cannot return its
+ * id -- so this is the facade authoring shape, mirroring cdb_conn_create_table.
+ * With the id in hand, author edges via cdb_conn_exec("LINK <type> FROM ...").
+ *
+ * card is the cardinality; enforced must be 0 or 1 (1 makes the engine enforce
+ * the cardinality); on_delete selects the endpoint-deletion behavior.
+ *
+ * CDB_E_INVALID_ARG: c, name or type is NULL, len is 0, or card / on_delete /
+ * enforced is out of range. CDB_E_EXISTS: the name is already a link type (use
+ * cdb_conn_link_type_id to recover an existing type's id). Other codes propagate
+ * from the engine. On any error *type is left 0. */
+cdb_status cdb_conn_create_link_type(cdb_conn *c, const char *name, size_t len,
+                                     cdb_conn_link_cardinality card, int enforced,
+                                     cdb_conn_link_on_delete on_delete, uint64_t *type);
+
+/* Recovers an existing link type's id by name, writing it to *type. The
+ * idempotent companion to cdb_conn_create_link_type: a consumer can ensure a type
+ * (create; on CDB_E_EXISTS, look up). Read-only; valid inside or outside a
+ * transaction.
+ *
+ * CDB_E_INVALID_ARG: c, name or type is NULL, or len is 0. CDB_E_NOT_FOUND: no
+ * link type has this name. On any error (including not-found) *type is left 0. */
+cdb_status cdb_conn_link_type_id(cdb_conn *c, const char *name, size_t len, uint64_t *type);
 
 #ifdef __cplusplus
 }

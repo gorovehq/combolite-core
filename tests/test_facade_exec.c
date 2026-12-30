@@ -400,6 +400,84 @@ static void test_create_vector(void)
     close_c(c);
 }
 
+/* ---- ADR-0044 / #194: the facade defines a link type and RETURNS its engine-
+ * assigned id (the gap: CREATE LINK TYPE via exec cannot), the idempotent lookup
+ * recovers the same id, and an edge authored with that id lands in $links.
+ *
+ * Under CDB_FACADE_EXEC_CHAOS the LINK mutation (via exec) is skipped, so the
+ * final $links scan finds 0 rows instead of 1 -> the binary fails -> the WILL_FAIL
+ * chaos variant passes, proving the edge write is really exercised. ---- */
+static void test_create_link_type(void)
+{
+    cdb_conn *c = open_c();
+    uint64_t store = 0;
+    uint64_t t = 0;
+    uint64_t t2 = 0;
+    uint64_t miss = 123; /* must be zeroed on not-found */
+    cdb_query_error err;
+    char sql[128];
+    const char *i1 = "INSERT INTO TABLE \"people\" (id, name) VALUES (1, \"A\");";
+    const char *i2 = "INSERT INTO TABLE \"people\" (id, name) VALUES (2, \"B\");";
+    memset(&err, 0, sizeof err);
+    make_people(c, &store);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, i1, strlen(i1), NULL, 0, &err),
+                                  err.message);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, i2, strlen(i2), NULL, 0, &err),
+                                  err.message);
+
+    /* Define a link type and recover its engine-assigned id. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_create_link_type(c, "supersedes", 10, CDB_CONN_LINK_CARD_N_M, 0,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t));
+    TEST_ASSERT_TRUE(t != 0);
+
+    /* Idempotent lookup returns the same id. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_link_type_id(c, "supersedes", 10, &t2));
+    TEST_ASSERT_EQUAL_UINT64(t, t2);
+
+    /* A missing type is NOT_FOUND (and zeroes the out-param); a re-create is EXISTS. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_conn_link_type_id(c, "nope", 4, &miss));
+    TEST_ASSERT_EQUAL_UINT64(0, miss);
+    t2 = 7;
+    TEST_ASSERT_EQUAL_INT(CDB_E_EXISTS,
+                          cdb_conn_create_link_type(c, "supersedes", 10, CDB_CONN_LINK_CARD_N_M, 0,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t2));
+    TEST_ASSERT_EQUAL_UINT64(0, t2); /* left 0 on error */
+
+    /* Author an edge with the recovered id (people entries 1 and 2); it must
+     * appear in the global $links store. */
+    snprintf(sql, sizeof sql, "LINK %llu FROM %llu:1 TO %llu:2;", (unsigned long long)t,
+             (unsigned long long)store, (unsigned long long)store);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, sql, strlen(sql), NULL, 0, &err),
+                                  err.message);
+    TEST_ASSERT_EQUAL_INT(1, query_rows(c, "SELECT Field(\"$id\") FROM Scan(\"$links\")", NULL, 0));
+    close_c(c);
+}
+
+/* ---- fail-closed: the facade link-type fns reject bad args and a NULL/missing
+ * type, leaving the out-param 0. ---- */
+static void test_create_link_type_failclosed(void)
+{
+    cdb_conn *c = open_c();
+    uint64_t t = 99;
+    /* Unknown cardinality / on-delete / enforced are fail-closed INVALID_ARG. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_link_type(c, "x", 1, (cdb_conn_link_cardinality)0, 0,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t));
+    TEST_ASSERT_EQUAL_UINT64(0, t);
+    t = 99;
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_link_type(c, "x", 1, CDB_CONN_LINK_CARD_N_M, 2,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t));
+    TEST_ASSERT_EQUAL_UINT64(0, t);
+    t = 99;
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_link_type(c, NULL, 0, CDB_CONN_LINK_CARD_N_M, 0,
+                                                    CDB_CONN_LINK_ON_DELETE_TOMBSTONE, &t));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_conn_link_type_id(c, "x", 1, NULL));
+    close_c(c);
+}
+
 /* ---- fail-closed: exec argument / bound / malformed handling ---- */
 static void test_exec_failclosed(void)
 {
@@ -635,6 +713,8 @@ int main(void)
     RUN_TEST(test_query_computed_scalar_entry_id);
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
+    RUN_TEST(test_create_link_type);
+    RUN_TEST(test_create_link_type_failclosed);
     RUN_TEST(test_exec_failclosed);
     RUN_TEST(test_exec_long_statements);
     RUN_TEST(test_exec_bad_optional_literal);
