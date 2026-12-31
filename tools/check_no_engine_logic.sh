@@ -14,10 +14,15 @@
 # no CMBQL grammar). The gate stays STRENGTHENED, not weakened: these move from
 # blanket-forbidden to an explicit allow-list (and the positive required-presence
 # list), while every real engine operation stays forbidden - the bundled
-# cdb_db_query entry, the evaluation functions, the exec helpers, cdb_db_create_store
-# (CREATE STORE goes through the compiled proc, not a direct call), cdb_table_insert
-# (DML goes through the proc), and all enclave / blob / crdt / reconcile / trigger
-# surface. Mirrored in tests/test_facade_opaque.c.
+# cdb_db_query entry, the evaluation functions, the exec helpers, the generic
+# cdb_db_create_store( (CREATE STORE goes through the compiled proc, not a direct
+# call), cdb_table_insert (DML goes through the proc), and the blob / crdt /
+# reconcile / trigger / rotate / raw-attach surface.
+# #203 (ADR-0049) adds the enclave AUTHORING primitives (cdb_db_create_enclave /
+# _open_enclave / _create_store_in_enclave): id-returning typed-create primitives
+# with no clean CMBQL grammar, the same category as table/vector create - allowed,
+# while the rest of the enclave surface (rotate / drop / raw attach) stays
+# forbidden. Mirrored in tests/test_facade_opaque.c.
 set -euo pipefail
 IFS=$'\n\t'
 
@@ -40,12 +45,15 @@ forbidden=(
   # Table/vector DML stays forbidden: writes go through the compiled proc path
   # (cdb_conn_exec), never a direct engine insert.
   'cdb_table_insert'
-  # Data-mutation / schema / enclave / blob / crdt / reconcile / trigger surface.
-  # NOTE: cdb_db_create_store stays forbidden - CREATE STORE goes through the
-  # compiled proc, not a direct call; only typed table/vector create (which have
-  # no CMBQL grammar) are the allowed F2 primitives below.
-  'cdb_db_create_store' 'cdb_db_add_schema' 'cdb_db_blob_'
-  'cdb_open_enclave' 'cdb_db_open_enclave' 'cdb_db_rotate_'
+  # Data-mutation / schema / blob / crdt / reconcile / trigger surface.
+  # NOTE: the GENERIC cdb_db_create_store( stays forbidden - CREATE STORE goes
+  # through the compiled proc, not a direct call; only typed table/vector create
+  # (no CMBQL grammar) and, since #203/ADR-0049, the enclave authoring primitives
+  # (cdb_db_create_enclave / _open_enclave / _create_store_in_enclave - id-return
+  # and no clean CMBQL grammar, same category) are the allowed primitives. The
+  # trailing '(' distinguishes the generic create from cdb_db_create_store_in_enclave.
+  'cdb_db_create_store(' 'cdb_db_add_schema' 'cdb_db_blob_'
+  'cdb_open_enclave' 'cdb_db_rotate_' 'cdb_db_enclave_attach' 'cdb_db_drop_enclave'
   'cdb_db_trigger_' 'cdb_db_crdt_' 'cdb_db_reconcile'
   'cdb_db_compact' 'cdb_db_scrub' 'cdb_tx_put'
 )
