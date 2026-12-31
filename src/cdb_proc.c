@@ -906,7 +906,13 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             pin.values = vm->regs[args[3]].payload;
             pin.len = vm->regs[args[3]].payload_len;
         } else {
+            /* A bare scalar VALUE is the single-field convention: tag it as
+             * field id 1 so cdb_ts_append sees a field-keyed object (it rejects
+             * an untagged scalar). A multi-field point is passed pre-encoded as a
+             * STRING/BINARY object (the branch above). db-combolite#202. */
             cdb_value_writer_init(&vw, enc, sizeof enc, vm->order, CDB_DECIMAL_UNBOUNDED);
+            cdb_value_begin_object(&vw);
+            cdb_value_field(&vw, 1);
             if (vm->regs[args[3]].type == CDB_TYPE_INT) {
                 cdb_value_write_int(&vw, vm->regs[args[3]].as.i64);
             } else if (vm->regs[args[3]].type == CDB_TYPE_F64) {
@@ -918,6 +924,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             } else {
                 cdb_value_write_null(&vw);
             }
+            cdb_value_end_object(&vw);
             pin.values = enc;
             pin.len = cdb_value_writer_len(&vw);
         }

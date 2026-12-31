@@ -387,6 +387,75 @@ cdb_status cdb_conn_create_link_type(cdb_conn *c, const char *name, size_t len,
  * link type has this name. On any error (including not-found) *type is left 0. */
 cdb_status cdb_conn_link_type_id(cdb_conn *c, const char *name, size_t len, uint64_t *type);
 
+/* How a time-series store treats a point older than its newest (public mirror
+ * of the engine's CDB_TS_LATE_*; kept in step by compile-time assertions). */
+typedef enum cdb_conn_ts_late_mode {
+    CDB_CONN_TS_LATE_ACCEPT = 0, /* accept late points */
+    CDB_CONN_TS_LATE_WITHIN = 1, /* accept within a lateness bound, else refuse */
+    CDB_CONN_TS_LATE_REJECT = 2, /* refuse any late point */
+    CDB_CONN_TS_LATE_HOLD = 3    /* hold late points in a side buffer */
+} cdb_conn_ts_late_mode;
+
+/* Creates an (empty) time-series store and writes its id to *store. This is the
+ * TS store authoring shape: CMBQL's "CREATE STORE ... MODEL timeseries" makes a
+ * generic store that is not a usable time-series store (db-combolite#202), so a
+ * TS store is created here, as vector/table stores are by cdb_conn_create_vector
+ * / cdb_conn_create_table. Add series afterward with cdb_conn_create_ts_series.
+ *
+ * late_mode selects late-point handling; lateness is in nanoseconds and used only
+ * by CDB_CONN_TS_LATE_WITHIN. Commits immediately, so it MUST NOT be called
+ * inside a transaction.
+ *
+ * CDB_E_INVALID_ARG: c, name or store is NULL, len is 0, or late_mode is out of
+ * range. CDB_E_EXISTS: the name is taken. Other codes propagate from the engine.
+ * On any error *store is left 0. */
+cdb_status cdb_conn_create_ts_store(cdb_conn *c, const char *name, size_t len,
+                                    cdb_conn_ts_late_mode late_mode, int64_t lateness,
+                                    uint64_t *store);
+
+/* The most fields a time-series series may have (public mirror of the engine's
+ * CDB_TS_MAX_FIELDS; the two are kept in step by a compile-time assertion). */
+#define CDB_CONN_TS_MAX_FIELDS 16u
+
+/* One field of a time-series series (public mirror): a strictly-increasing id
+ * and a cdb_value.h value type (CDB_TYPE_INT / CDB_TYPE_F64 / CDB_TYPE_F32 /
+ * CDB_TYPE_BOOL / CDB_TYPE_STRING). */
+typedef struct cdb_conn_ts_field {
+    uint64_t id;
+    uint8_t type;
+} cdb_conn_ts_field;
+
+/* A time-series series' schema (public mirror). precision is a cdb_ts_precision
+ * (cdb_value.h: CDB_TS_SECONDS .. CDB_TS_NANOS); window is in ticks of that
+ * precision (0 => the engine default); change_of_value folds a point equal to
+ * the previous one. fields[0..nfields) carry strictly-increasing ids. */
+typedef struct cdb_conn_ts_config {
+    uint8_t precision;
+    int64_t window;
+    int change_of_value;
+    uint16_t nfields;
+    cdb_conn_ts_field fields[CDB_CONN_TS_MAX_FIELDS];
+} cdb_conn_ts_config;
+
+/* Creates (or, when it already exists, returns) a time-series series named name
+ * in an existing time-series store, writing its engine-assigned id to *series.
+ * The store is created first with cdb_conn_exec("CREATE STORE ... MODEL
+ * timeseries"); this is the series authoring shape, because a series needs a
+ * field schema (cfg) that CMBQL's CREATE SERIES cannot express (db-combolite#202,
+ * mirroring cdb_conn_create_table / cdb_conn_create_vector). With the id in hand,
+ * append points via cdb_conn_exec("APPEND INTO TIMESERIES ... SERIES <id> ...").
+ *
+ * Runs in its own transaction, so it MUST NOT be called inside one. An existing
+ * series is returned as is, whatever cfg says (idempotent).
+ *
+ * CDB_E_INVALID_ARG: c, store, name, cfg or series is NULL, a length is 0,
+ * nfields is 0 or exceeds CDB_CONN_TS_MAX_FIELDS, or precision is out of range.
+ * CDB_E_NOT_FOUND: no store of that name. Other codes propagate from the engine.
+ * On any error *series is left 0. */
+cdb_status cdb_conn_create_ts_series(cdb_conn *c, const char *store, size_t store_len,
+                                     const char *name, size_t name_len,
+                                     const cdb_conn_ts_config *cfg, uint64_t *series);
+
 #ifdef __cplusplus
 }
 #endif
