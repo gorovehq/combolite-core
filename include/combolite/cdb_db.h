@@ -86,6 +86,16 @@ typedef struct cdb_conn_config {
     cdb_conn_durability durability; /* default level; 0 => DEFAULT */
     unsigned max_open_stores;       /* cap on concurrently open stores; 0 => a default */
     size_t max_record_bytes;        /* largest record payload; 0 => a default */
+    /* Enclave key provisioning (spec 12.3, db-combolite#203). When non-NULL, the
+     * database's master key is resolved from this URI at open, enabling enclave
+     * authoring (cdb_conn_create_enclave / _open_enclave). Use the built-in env
+     * provider ("env://VAR", where VAR holds the hex key) for development; a
+     * KMS/vault provider needs the C-API key_provider hook, which the facade does
+     * not expose. The facade copies the string (the caller need not keep it), and
+     * selects AES-256-GCM at rest. SECURITY: pass a URI that references a secret
+     * -- never an inlined key; keep real keys out of argv, env dumps and logs.
+     * Added last so bindings that mirror the earlier fields keep their offsets. */
+    const char *master_key_uri;
 } cdb_conn_config;
 
 /* ------------------------------------------------------------- lifecycle */
@@ -455,6 +465,51 @@ typedef struct cdb_conn_ts_config {
 cdb_status cdb_conn_create_ts_series(cdb_conn *c, const char *store, size_t store_len,
                                      const char *name, size_t name_len,
                                      const cdb_conn_ts_config *cfg, uint64_t *series);
+
+/* ------------------------------------------------------------- enclaves (spec 12)
+ *
+ * Encrypted stores at rest (db-combolite#203). The database must have been opened
+ * with cdb_conn_config.master_key_uri set, or every call here fails closed
+ * (CDB_E_SECURITY). An enclave is an encryption domain with its own key; a store
+ * placed inside one has its pages encrypted at rest, readable only while the
+ * enclave is open in the session. Authoring a store's rows and reading them back
+ * use the ordinary cdb_conn_exec / cdb_conn_query paths once the store exists and
+ * the enclave is open. */
+
+/* Creates an enclave and opens it in this session, returning its id in *out.
+ *
+ * key_ref resolves the enclave's own key (e.g. "env://VAR"); it is recorded so the
+ * enclave reopens on a later connection (via cdb_conn_open_enclave). rotate_interval
+ * (nanoseconds; 0 => the database default) and rotate_overdue (0 => default, 1 warn,
+ * 2 refuse writes, 3 refuse open; spec 12.4) set the rotation policy.
+ *
+ * CDB_E_INVALID_ARG: c not open, key_ref/out NULL, key_ref_len 0, or rotate_overdue
+ * > 3. CDB_E_SECURITY: no master key provisioned (master_key_uri unset). CDB_E_STATE:
+ * called inside a transaction (the directory record is a catalog change). On any
+ * failure *out is 0 (fail-closed). */
+cdb_status cdb_conn_create_enclave(cdb_conn *c, const char *key_ref, size_t key_ref_len,
+                                   uint64_t rotate_interval, uint32_t rotate_overdue,
+                                   uint64_t *out);
+
+/* Opens an existing enclave (by id) in this session so its stores decrypt. The
+ * directory record is the source of truth; the caller supplies only the id, and the
+ * recorded key reference is resolved and authenticated against a root page -- a key
+ * that does not authenticate fails closed and caches nothing.
+ *
+ * CDB_E_INVALID_ARG: c not open. CDB_E_SECURITY: no master key, or the key does not
+ * authenticate. CDB_E_NOT_FOUND: id is not an enclave, or names a dropped one. */
+cdb_status cdb_conn_open_enclave(cdb_conn *c, uint64_t enclave_id);
+
+/* Creates a DOCUMENT store inside an open enclave, returning its id in *id. The
+ * enclave must already be open in this session (its key encrypts the store's pages);
+ * only the document model may join an enclave this slice -- any other model would be
+ * refused by the engine (CDB_E_UNSUPPORTED). Author bodies with cdb_conn_exec
+ * (INSERT INTO POOL ...) and read them with cdb_conn_query once the enclave is open.
+ *
+ * CDB_E_INVALID_ARG: c not open, name/id NULL, or len 0. CDB_E_SECURITY: the enclave
+ * is not open (its key is absent). On any failure *id is 0 (fail-closed). */
+cdb_status cdb_conn_create_enclave_store(cdb_conn *c, const char *name, size_t len,
+                                         uint64_t enclave_id, uint64_t *id);
 
 #ifdef __cplusplus
 }

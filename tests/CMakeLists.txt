@@ -400,3 +400,15 @@ set_tests_properties("combolite-core:test_facade_exec_chaos" PROPERTIES
   LABELS "combolite-core"
   ENVIRONMENT "CDB_FACADE_EXEC_CHAOS=1"
   WILL_FAIL TRUE)
+
+# Enclave authoring through the facade (db-combolite#203).
+cdb_add_test(test_facade_enclave)
+
+# Enclave chaos variant (red->green): with the INSERT skipped, the enclave-open
+# read finds 0 rows instead of 1, so WILL_FAIL passes - proving the authored,
+# encrypted write is really exercised through the facade.
+add_test(NAME "combolite-core:test_facade_enclave_chaos" COMMAND test_facade_enclave)
+set_tests_properties("combolite-core:test_facade_enclave_chaos" PROPERTIES
+  LABELS "combolite-core"
+  ENVIRONMENT "CDB_FACADE_EXEC_CHAOS=1"
+  WILL_FAIL TRUE)

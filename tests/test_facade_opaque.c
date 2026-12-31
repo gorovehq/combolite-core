@@ -6,7 +6,8 @@
  *     type, and cdb_conn is incomplete there (this TU includes only the public
  *     header, so it cannot see the definition);
  *   - the facade .c calls only engine entry points, no operational engine
- *     surface (query/exec/compile/create_store/enclave/blob/crdt/...).
+ *     surface (query/exec/compile/generic-create_store/enclave-rotate-attach/
+ *     blob/crdt/...); the enclave AUTHORING primitives are allowed (#203/ADR-0049).
  * CDB_FACADE_SRCDIR is the repo root, injected by CMake. */
 #define _POSIX_C_SOURCE 200809L
 
@@ -113,7 +114,8 @@ static void test_public_header_includes_only_public(void)
 }
 
 /* The facade .c contains only pass-through engine entry points, no operational
- * engine surface (no query/exec/compile/catalog/enclave/blob/crdt/... logic). */
+ * engine surface (no query/exec/compile/catalog/enclave-rotate-attach/blob/crdt/...
+ * logic; the enclave authoring primitives are allowed per #203/ADR-0049). */
 static void test_facade_calls_only_engine_entrypoints(void)
 {
     char *s = slurp("src/cdb_db_facade.c");
@@ -125,10 +127,11 @@ static void test_facade_calls_only_engine_entrypoints(void)
         "cdb_eval_compare",       "cdb_eval_resolve",    "cdb_eval_ctx_",
         "cdb_eval_make_",         "cdb_eval_is_",        "cdb_exec_set_mock_scan",
         "cdb_exec_row_get_field", "cdb_exec_row_copy",   "cdb_table_insert",
-        "cdb_db_create_store",    "cdb_db_add_schema",   "cdb_db_blob_",
-        "cdb_open_enclave",       "cdb_db_open_enclave", "cdb_db_rotate_",
-        "cdb_db_trigger_",        "cdb_db_crdt_",        "cdb_db_reconcile",
-        "cdb_db_compact",         "cdb_db_scrub",        "cdb_tx_put",
+        "cdb_db_create_store(",   "cdb_db_add_schema",   "cdb_db_blob_",
+        "cdb_open_enclave",       "cdb_db_rotate_",      "cdb_db_enclave_attach",
+        "cdb_db_drop_enclave",    "cdb_db_trigger_",     "cdb_db_crdt_",
+        "cdb_db_reconcile",       "cdb_db_compact",      "cdb_db_scrub",
+        "cdb_tx_put",
     };
     size_t i;
     for (i = 0; i < sizeof forbidden / sizeof forbidden[0]; i++) {

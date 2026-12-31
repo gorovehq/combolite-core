@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "cdb_db.h"       /* internal: full struct cdb_db, cdb_db_config, cdb_db_open */
+#include "cdb_catalog.h"  /* CDB_MODEL_DOCUMENT (enclave store placement, #203) */
 #include "cdb_compiler.h" /* F1: cdb_compile_query, cdb_compile_error (mapped, not leaked) */
 #include "cdb_doc.h"      /* cdb_doc_buffers_size */
 #include "cdb_exec.h"     /* F1: cdb_exec_open/next/close, cdb_exec_cursor/row, cdb_eval_param */
@@ -338,6 +339,23 @@ cdb_status cdb_conn_open(cdb_conn **out, const cdb_env *env, const char *base,
         return st;
     }
     c->cfg.durability = dur;
+
+    /* Enclave key provisioning (db-combolite#203): copy the master-key URI into
+     * owned memory (the caller's cfg is transient) and select AES-256-GCM at rest.
+     * The engine resolves the URI at open (built-in env:// provider, or a C-API
+     * key_provider the facade does not expose). Fail-closed on the owned copy. */
+    if (local.master_key_uri != NULL) {
+        size_t mk_len = strlen(local.master_key_uri) + 1u;
+        char *mk = (char *)facade_alloc(c, mk_len);
+        if (c->alloc_failed) {
+            facade_free_owned(c);
+            free(c);
+            return CDB_E_OUT_OF_BUDGET;
+        }
+        memcpy(mk, local.master_key_uri, mk_len);
+        c->cfg.master_key_uri = mk;
+        c->cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    }
 
     if (local.create != 0) {
         memset(&header, 0, sizeof header);
@@ -1162,4 +1180,53 @@ cdb_status cdb_conn_create_ts_series(cdb_conn *c, const char *store, size_t stor
         *series = 0;
     }
     return st;
+}
+
+/* ------------------------------------------------------------- enclaves (#203)
+ *
+ * Thin pass-throughs to the engine's enclave API (cdb_db_create_enclave /
+ * _open_enclave / _create_store_in_enclave), which each take the database's
+ * re-entrant lock internally -- so, like cdb_conn_create_vector, no extra lock or
+ * transaction here. All require a master key provisioned at open; without it the
+ * engine fails closed (CDB_E_SECURITY). */
+
+cdb_status cdb_conn_create_enclave(cdb_conn *c, const char *key_ref, size_t key_ref_len,
+                                   uint64_t rotate_interval, uint32_t rotate_overdue,
+                                   uint64_t *out)
+{
+    if (out != NULL) {
+        *out = 0;
+    }
+    if (c == NULL || !c->open || key_ref == NULL || key_ref_len == 0u || out == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    /* key_ref is a C string in the engine API; an embedded NUL inside the stated
+     * length is a malformed argument (fail-closed). The engine bounds the length
+     * (CDB_ENCLAVE_KEYREF_MAX). */
+    if (memchr(key_ref, '\0', key_ref_len) != NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    return cdb_db_create_enclave(&c->db, key_ref, rotate_interval, rotate_overdue, out);
+}
+
+cdb_status cdb_conn_open_enclave(cdb_conn *c, uint64_t enclave_id)
+{
+    if (c == NULL || !c->open) {
+        return CDB_E_INVALID_ARG;
+    }
+    return cdb_db_open_enclave(&c->db, enclave_id);
+}
+
+cdb_status cdb_conn_create_enclave_store(cdb_conn *c, const char *name, size_t len,
+                                         uint64_t enclave_id, uint64_t *id)
+{
+    if (id != NULL) {
+        *id = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0u || id == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    /* Document model only this slice; the engine refuses any other (CDB_E_UNSUPPORTED)
+     * rather than write it partly in the clear. */
+    return cdb_db_create_store_in_enclave(&c->db, name, len, CDB_MODEL_DOCUMENT, enclave_id, id);
 }
