@@ -262,6 +262,13 @@ static cdb_status row_field_resolver(void *user_data, const char *path, size_t p
         *found = 1;
     }
 
+    /* A time-series point row carries its timestamp; expose it as $timestamp so a
+     * TimeSeries source composes with window(field: "$timestamp", ...) (#206). */
+    if (path_len == 10 && memcmp(path, "$timestamp", 10) == 0) {
+        cdb_eval_make_int(out_val, row->timestamp);
+        *found = 1;
+    }
+
     return CDB_OK;
 }
 
@@ -591,6 +598,116 @@ static cdb_status scan_next(cdb_exec_op *op, cdb_exec_cursor *cur, cdb_exec_row 
 }
 
 static const cdb_exec_vtab scan_vtab = {scan_open, scan_next, scan_reset, scan_close};
+
+/* --------------------------------------------------------------------------
+ * Operator 0x10: TIMESERIES (leaf points source, db-combolite#206)
+ *
+ * Streams a single series' points with from <= ts < to, oldest first, one row
+ * per point carrying the point's timestamp (reachable as $timestamp) and the
+ * series id as $entry_id. Composes with window(field: "$timestamp", ...) +
+ * aggregate(count(*)) for cadence. Points come from cdb_ts_range in bounded
+ * batches (no heap: the value buffer is arena-allocated at build).
+ * -------------------------------------------------------------------------- */
+#define CDB_EXEC_TS_BATCH 64u
+
+typedef struct cdb_exec_timeseries {
+    cdb_exec_op base;
+    const char *store_name;
+    size_t store_name_len;
+    uint64_t series;
+    int64_t from_ts;
+    int64_t to_ts;
+    uint64_t store_id;
+    int64_t cur_from; /* continuation: next from for cdb_ts_range */
+    int done;         /* the range is exhausted */
+    uint8_t *buf;     /* value bytes for the current batch */
+    size_t buf_cap;
+    cdb_ts_row rows[CDB_EXEC_TS_BATCH];
+    size_t n;   /* points in the current batch */
+    size_t idx; /* next point to emit */
+} cdb_exec_timeseries;
+
+static cdb_status timeseries_open(cdb_exec_op *op, cdb_exec_cursor *cur)
+{
+    cdb_exec_timeseries *t = (cdb_exec_timeseries *)op;
+    int found = 0;
+    cdb_status st;
+
+    t->cur_from = t->from_ts;
+    t->done = 0;
+    t->n = 0;
+    t->idx = 0;
+    t->store_id = 0;
+
+    if (cur->cat != NULL) {
+        if ((st = cdb_catalog_find_store(cur->cat, t->store_name, t->store_name_len, &t->store_id,
+                                         &found))
+            != CDB_OK)
+            return st;
+        if (!found)
+            return CDB_E_NOT_FOUND; /* a misspelt store is an error, not empty */
+    }
+    return CDB_OK;
+}
+
+static cdb_status timeseries_next(cdb_exec_op *op, cdb_exec_cursor *cur, cdb_exec_row *out_row,
+                                  int *has_row)
+{
+    cdb_exec_timeseries *t = (cdb_exec_timeseries *)op;
+    cdb_status st;
+
+    *has_row = 0;
+    for (;;) {
+        if (t->idx < t->n) {
+            const cdb_ts_row *r = &t->rows[t->idx++];
+            memset(out_row, 0, CDB_EXEC_ROW_SIZE(0));
+            out_row->store_id = t->store_id;
+            out_row->entry_id = t->series;
+            out_row->model = CDB_MODEL_TIME_SERIES;
+            out_row->timestamp = r->ts;
+            *has_row = 1;
+            return CDB_OK;
+        }
+        if (t->done || cur->db == NULL)
+            return CDB_OK; /* no more points */
+
+        {
+            int64_t next = t->cur_from;
+            size_t got = 0;
+            st = cdb_ts_range(cur->db, t->store_id, t->series, t->cur_from, t->to_ts, t->buf,
+                              t->buf_cap, t->rows, CDB_EXEC_TS_BATCH, &got, &next);
+            if (st != CDB_OK)
+                return st;
+            t->n = got;
+            t->idx = 0;
+            /* Continuation did not advance, or the window is drained: stop after
+             * emitting what this batch held (fail-closed against a spin). */
+            if (got == 0 || next <= t->cur_from || next >= t->to_ts)
+                t->done = 1;
+            t->cur_from = next;
+        }
+    }
+}
+
+static cdb_status timeseries_reset(cdb_exec_op *op, cdb_exec_cursor *cur)
+{
+    cdb_exec_timeseries *t = (cdb_exec_timeseries *)op;
+    (void)cur;
+    t->cur_from = t->from_ts;
+    t->done = 0;
+    t->n = 0;
+    t->idx = 0;
+    return CDB_OK;
+}
+
+static void timeseries_close(cdb_exec_op *op, cdb_exec_cursor *cur)
+{
+    (void)op;
+    (void)cur;
+}
+
+static const cdb_exec_vtab timeseries_vtab = {timeseries_open, timeseries_next, timeseries_reset,
+                                              timeseries_close};
 
 /* --------------------------------------------------------------------------
  * Operator 0x02: FILTER
@@ -2983,6 +3100,32 @@ static cdb_status build_exec_tree(cdb_exec_cursor *cur, const uint8_t **p, const
             op->mc = (cdb_scan_model_cursor *)cdb_exec_arena_alloc(
                 &cur->arena, sizeof(cdb_scan_model_cursor), sizeof(void *));
             if (op->mc == NULL)
+                return CDB_E_OUT_OF_BUDGET;
+        }
+        *out_op = &op->base;
+        return CDB_OK;
+    }
+
+    case CDB_QUERY_NODE_TIMESERIES: {
+        cdb_exec_timeseries *op = (cdb_exec_timeseries *)cdb_exec_arena_alloc(
+            &cur->arena, sizeof(cdb_exec_timeseries), sizeof(void *));
+        if (op == NULL)
+            return CDB_E_OUT_OF_BUDGET;
+        op->base.vtab = &timeseries_vtab;
+        op->base.tag = CDB_QUERY_NODE_TIMESERIES;
+        op->store_name = node.as.timeseries.store;
+        op->store_name_len = node.as.timeseries.store_len;
+        op->series = node.as.timeseries.series;
+        op->from_ts = node.as.timeseries.from_ts;
+        op->to_ts = node.as.timeseries.to_ts;
+        op->buf = NULL;
+        op->buf_cap = 0;
+        /* Arena-allocate the batch value buffer (no heap); a page holds a
+         * CDB_EXEC_TS_BATCH batch of small TS point values comfortably. */
+        if (cur->db != NULL) {
+            op->buf_cap = cur->db->pager.page_size;
+            op->buf = (uint8_t *)cdb_exec_arena_alloc(&cur->arena, op->buf_cap, sizeof(void *));
+            if (op->buf == NULL)
                 return CDB_E_OUT_OF_BUDGET;
         }
         *out_op = &op->base;

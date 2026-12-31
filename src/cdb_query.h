@@ -49,6 +49,7 @@
 #define CDB_QUERY_NODE_WINDOW 0x0Du
 #define CDB_QUERY_NODE_ASOF_JOIN 0x0Eu
 #define CDB_QUERY_NODE_UNNEST 0x0Fu
+#define CDB_QUERY_NODE_TIMESERIES 0x10u
 
 /* Expression tags (spec 14.19.3). */
 #define CDB_QUERY_EXPR_LITERAL 0x20u
@@ -408,6 +409,13 @@ typedef struct cdb_query_node {
             const char *index_alias;
             size_t index_alias_len;
         } unnest;
+        struct {
+            const char *store;
+            size_t store_len;
+            uint64_t series;
+            int64_t from_ts;
+            int64_t to_ts;
+        } timeseries;
     } as;
 } cdb_query_node;
 
@@ -443,6 +451,10 @@ cdb_status cdb_query_write_text_search(cdb_query_writer *w, uint8_t mode, uint64
 cdb_status cdb_query_write_field_name(cdb_query_writer *w, const char *field, size_t field_len);
 cdb_status cdb_query_write_vector_search(cdb_query_writer *w, const char *field, size_t field_len,
                                          uint64_t k, uint8_t metric);
+/* Leaf time-series points source: streams a series' points with from <= ts < to
+ * (db-combolite#206). store is the TS store name; series its id. */
+cdb_status cdb_query_write_timeseries(cdb_query_writer *w, const char *store, size_t len,
+                                      uint64_t series, int64_t from_ts, int64_t to_ts);
 cdb_status cdb_query_write_hybrid_rank(cdb_query_writer *w, uint8_t fuse, size_t n_branches);
 cdb_status cdb_query_write_branch_weight(cdb_query_writer *w, uint32_t weight);
 cdb_status cdb_query_write_window(cdb_query_writer *w, uint8_t type, const char *time_field,

@@ -105,6 +105,13 @@ struct ast_node {
             size_t len;
         } scan;
         struct {
+            const char *store_name;
+            size_t store_len;
+            uint64_t series;
+            int64_t from_ts;
+            int64_t to_ts;
+        } timeseries;
+        struct {
             ast_node *input;
             ast_expr *cond;
         } filter;
@@ -1091,6 +1098,15 @@ static int parse_uint_arg(compiler_ctx *ctx, uint64_t *out)
     return 0;
 }
 
+static int parse_int_arg(compiler_ctx *ctx, int64_t *out)
+{
+    cdb_token t;
+    if (expect(ctx, CDB_TOK_INT, "Expected integer value", &t) != CDB_OK)
+        return -1;
+    *out = t.num_val.i64;
+    return 0;
+}
+
 /* Case-insensitive match of a pooled string against a C literal. */
 static int strval_ci_eq(const char *s, size_t len, const char *lit)
 {
@@ -1354,6 +1370,61 @@ static int parse_traverse_args(compiler_ctx *ctx, ast_node *n)
     return 0;
 }
 
+/* TimeSeries(store: "s", series: N[, from: T0][, to: T1]) -- the leaf points
+ * source (db-combolite#206). store + series are required; from/to default to the
+ * full range. */
+static int parse_timeseries_args(compiler_ctx *ctx, ast_node *n)
+{
+    int have_store = 0, have_series = 0;
+    n->as.timeseries.store_name = "";
+    n->as.timeseries.store_len = 0;
+    n->as.timeseries.series = 0;
+    n->as.timeseries.from_ts = INT64_MIN;
+    n->as.timeseries.to_ts = INT64_MAX;
+
+    while (!match(ctx, CDB_TOK_RPAREN, NULL)) {
+        cdb_token key;
+        if (parse_arg_key(ctx, &key) != 0)
+            return -1;
+        if (cdb_token_equals_ci(&key, "store")) {
+            size_t sl = 0;
+            const char *sname = parse_strval(ctx, &sl);
+            if (!sname)
+                return -1;
+            n->as.timeseries.store_name = sname;
+            n->as.timeseries.store_len = sl;
+            have_store = 1;
+        } else if (cdb_token_equals_ci(&key, "series")) {
+            if (parse_uint_arg(ctx, &n->as.timeseries.series) != 0)
+                return -1;
+            have_series = 1;
+        } else if (cdb_token_equals_ci(&key, "from")) {
+            if (parse_int_arg(ctx, &n->as.timeseries.from_ts) != 0)
+                return -1;
+        } else if (cdb_token_equals_ci(&key, "to")) {
+            if (parse_int_arg(ctx, &n->as.timeseries.to_ts) != 0)
+                return -1;
+        } else {
+            set_error(ctx, &key, "Unknown TimeSeries argument");
+            return -1;
+        }
+        match(ctx, CDB_TOK_COMMA, NULL);
+    }
+    if (!have_store) {
+        set_error(ctx, NULL, "TimeSeries requires a 'store' argument");
+        return -1;
+    }
+    if (!have_series) {
+        set_error(ctx, NULL, "TimeSeries requires a 'series' argument");
+        return -1;
+    }
+    if (n->as.timeseries.to_ts < n->as.timeseries.from_ts) {
+        set_error(ctx, NULL, "TimeSeries 'to' below 'from'");
+        return -1;
+    }
+    return 0;
+}
+
 /* Parses the NamedArgList of an asof_join stage/constructor into node n (already
  * tagged, left/right set). Requires left_time and right_time; validates kind. */
 static int parse_asof_join_args(compiler_ctx *ctx, ast_node *n)
@@ -1605,6 +1676,17 @@ static ast_node *parse_source(compiler_ctx *ctx)
         n->tag = CDB_QUERY_NODE_TEXT_SEARCH;
         n->as.text_search.input = src;
         if (parse_text_search_args(ctx, n) != 0)
+            return NULL;
+        return n;
+    }
+    if (match(ctx, CDB_TOK_KW_TIMESERIES, &tok)) {
+        if (expect(ctx, CDB_TOK_LPAREN, "Expected '(' after TimeSeries", NULL) != CDB_OK)
+            return NULL;
+        ast_node *n = alloc_node(ctx);
+        if (!n)
+            return NULL;
+        n->tag = CDB_QUERY_NODE_TIMESERIES;
+        if (parse_timeseries_args(ctx, n) != 0)
             return NULL;
         return n;
     }
@@ -2422,6 +2504,10 @@ static cdb_status serialize_node(cdb_query_writer *w, const ast_node *n)
         return CDB_E_INVALID_ARG;
     switch (n->tag) {
     case CDB_QUERY_NODE_SCAN: return cdb_query_write_scan(w, n->as.scan.store_name, n->as.scan.len);
+    case CDB_QUERY_NODE_TIMESERIES:
+        return cdb_query_write_timeseries(w, n->as.timeseries.store_name,
+                                          n->as.timeseries.store_len, n->as.timeseries.series,
+                                          n->as.timeseries.from_ts, n->as.timeseries.to_ts);
 
     case CDB_QUERY_NODE_FILTER: {
         cdb_status s = cdb_query_write_filter(w);

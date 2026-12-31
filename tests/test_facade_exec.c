@@ -1020,6 +1020,119 @@ static void test_create_ts_series_failclosed(void)
     close_c(c);
 }
 
+/*
+ * db-combolite#206: the TimeSeries leaf points source. After authoring a series
+ * and appending points (#205), a facade-only consumer reads the points back —
+ * raw ($timestamp), bounded by from/to, and aggregated in-engine for cadence
+ * (count of points in a time bucket). Under CDB_FACADE_EXEC_CHAOS the APPENDs are
+ * skipped, so the read-backs find fewer rows (the gate goes red).
+ */
+static void test_facade_timeseries_points(void)
+{
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    cdb_conn_ts_config cfg;
+    uint64_t series = 0, store = 0;
+    int64_t ids[8];
+    int n = 0, i;
+    const int64_t times[5] = {10, 100, 150, 5000, 5100};
+    char app[160];
+    char q[256];
+    memset(&err, 0, sizeof err);
+
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_create_ts_store(c, "metrics", 7, CDB_CONN_TS_LATE_ACCEPT, 0, &store));
+    memset(&cfg, 0, sizeof cfg);
+    cfg.precision = CDB_TS_MILLIS;
+    cfg.nfields = 1;
+    cfg.fields[0].id = 1;
+    cfg.fields[0].type = CDB_TYPE_F64;
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_create_ts_series(c, "metrics", 7, "events", 6, &cfg, &series));
+
+    for (i = 0; i < 5; i++) {
+        snprintf(app, sizeof app,
+                 "APPEND INTO TIMESERIES \"metrics\" SERIES %llu TIME %lld VALUE 1.0;",
+                 (unsigned long long)series, (long long)times[i]);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, app, strlen(app), NULL, 0, &err),
+                                      err.message);
+    }
+
+    /* Raw points: all five, oldest first, $timestamp == the appended times. */
+    snprintf(q, sizeof q,
+             "SELECT Field(\"$timestamp\") FROM TimeSeries(store: \"metrics\", series: %llu)",
+             (unsigned long long)series);
+    TEST_ASSERT_EQUAL_INT(5, query_ints(c, q, ids, 8, &n));
+    TEST_ASSERT_EQUAL_INT(5, n);
+    for (i = 0; i < 5; i++) {
+        TEST_ASSERT_EQUAL_INT64(times[i], ids[i]);
+    }
+
+    /* Bounded by from/to [0,1000): the first three points only. */
+    snprintf(q, sizeof q,
+             "SELECT Field(\"$timestamp\") FROM TimeSeries(store: \"metrics\", series: %llu, "
+             "from: 0, to: 1000)",
+             (unsigned long long)series);
+    TEST_ASSERT_EQUAL_INT(3, query_ints(c, q, ids, 8, &n));
+
+    /* Cadence in-engine: COUNT of points in a bucket (count-in-range). */
+    snprintf(q, sizeof q,
+             "SELECT n FROM TimeSeries(store: \"metrics\", series: %llu, from: 0, to: 1000) | "
+             "aggregate(n: count(*))",
+             (unsigned long long)series);
+    TEST_ASSERT_EQUAL_INT(1, query_ints(c, q, ids, 8, &n));
+    TEST_ASSERT_EQUAL_INT64(3, ids[0]);
+    snprintf(q, sizeof q,
+             "SELECT n FROM TimeSeries(store: \"metrics\", series: %llu, from: 5000, to: 6000) | "
+             "aggregate(n: count(*))",
+             (unsigned long long)series);
+    TEST_ASSERT_EQUAL_INT(1, query_ints(c, q, ids, 8, &n));
+    TEST_ASSERT_EQUAL_INT64(2, ids[0]);
+
+    close_c(c);
+}
+
+static void test_facade_timeseries_failclosed(void)
+{
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    cdb_query *qh = NULL;
+    uint64_t store = 0;
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_create_ts_store(c, "m", 1, CDB_CONN_TS_LATE_ACCEPT, 0, &store));
+
+    /* Unknown store: fail-closed (NOT_FOUND) at open, surfaced by the first next. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_query(c, "SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                            "\"nope\", series: 1)",
+                                         strlen("SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                                "\"nope\", series: 1)"),
+                                         &qh, &err));
+    {
+        int has = 0;
+        TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_query_next(qh, &has));
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_close(qh));
+    qh = NULL;
+
+    /* Missing required args and a bad range are compile errors (fail-closed). */
+    TEST_ASSERT_NOT_EQUAL(CDB_OK,
+                          cdb_conn_query(c, "SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                            "\"m\")",
+                                         strlen("SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                                "\"m\")"),
+                                         &qh, &err));
+    TEST_ASSERT_NOT_EQUAL(CDB_OK,
+                          cdb_conn_query(c, "SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                            "\"m\", series: 1, from: 100, to: 10)",
+                                         strlen("SELECT Field(\"$timestamp\") FROM TimeSeries(store: "
+                                                "\"m\", series: 1, from: 100, to: 10)"),
+                                         &qh, &err));
+
+    close_c(c);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1042,6 +1155,8 @@ int main(void)
     RUN_TEST(test_create_vector_failclosed);
     RUN_TEST(test_create_ts_series);
     RUN_TEST(test_create_ts_series_failclosed);
+    RUN_TEST(test_facade_timeseries_points);
+    RUN_TEST(test_facade_timeseries_failclosed);
     RUN_TEST(test_create_in_tx_rejected);
     return UNITY_END();
 }
