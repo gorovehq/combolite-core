@@ -884,6 +884,142 @@ static void test_create_in_tx_rejected(void)
     close_c(c);
 }
 
+/*
+ * db-combolite#202: time-series series authoring through the facade. CMBQL
+ * CREATE SERIES cannot express a field schema (it calls cdb_ts_series with
+ * def=NULL, which is lookup-only and fails CDB_E_CORRUPT on a fresh store).
+ * cdb_conn_create_ts_series supplies the schema, so a series can be created,
+ * appended to, and enumerated via Scan. Under CDB_FACADE_EXEC_CHAOS the APPEND
+ * mutation is skipped; create + series enumeration still hold.
+ */
+static void test_create_ts_series(void)
+{
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    cdb_conn_ts_config cfg;
+    uint64_t series = 0, series2 = 0, store = 0;
+    int64_t ids[4];
+    int n = 0;
+    char app[160];
+    memset(&err, 0, sizeof err);
+
+    /* A usable TS store comes from the typed create, not "CREATE STORE ... MODEL
+     * timeseries" (which makes a generic, unusable store -- db-combolite#202). */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_create_ts_store(c, "metrics", 7, CDB_CONN_TS_LATE_ACCEPT, 0, &store));
+    TEST_ASSERT_TRUE(store > 0);
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.precision = CDB_TS_MILLIS;
+    cfg.window = 60000;
+    cfg.nfields = 1;
+    cfg.fields[0].id = 1;
+    cfg.fields[0].type = CDB_TYPE_F64;
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_create_ts_series(c, "metrics", 7, "cpu", 3, &cfg, &series));
+    TEST_ASSERT_TRUE(series > 0);
+
+    /* Idempotent: creating the same series name returns the same id. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_conn_create_ts_series(c, "metrics", 7, "cpu", 3, &cfg, &series2));
+    TEST_ASSERT_EQUAL_UINT64(series, series2);
+
+    /* Append a point to the created series (now that it has a schema). */
+    snprintf(app, sizeof app,
+             "APPEND INTO TIMESERIES \"metrics\" SERIES %llu TIME 1000 VALUE 42.5;",
+             (unsigned long long)series);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, app, strlen(app), NULL, 0, &err),
+                                  err.message);
+
+    /* Scan over the TS store enumerates its series; the created series shows up,
+     * its $entry_id equal to the returned series id. */
+    TEST_ASSERT_EQUAL_INT(
+        1, query_ints(c, "SELECT Field(\"$entry_id\") FROM Scan(\"metrics\")", ids, 4, &n));
+    TEST_ASSERT_EQUAL_INT(1, n);
+    TEST_ASSERT_EQUAL_INT64((int64_t)series, ids[0]);
+
+    close_c(c);
+}
+
+static void test_create_ts_series_failclosed(void)
+{
+    cdb_conn *c = open_c();
+    cdb_query_error err;
+    cdb_conn_ts_config cfg;
+    uint64_t series = 7, store = 0;
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_conn_create_ts_store(c, "m", 1, CDB_CONN_TS_LATE_ACCEPT, 0, &store));
+
+    /* create_ts_store fail-closed: NULL args, zero len, bad late mode. */
+    {
+        uint64_t s2 = 5;
+        TEST_ASSERT_EQUAL_INT(
+            CDB_E_INVALID_ARG,
+            cdb_conn_create_ts_store(NULL, "x", 1, CDB_CONN_TS_LATE_ACCEPT, 0, &s2));
+        TEST_ASSERT_EQUAL_UINT64(0, s2);
+        TEST_ASSERT_EQUAL_INT(
+            CDB_E_INVALID_ARG,
+            cdb_conn_create_ts_store(c, NULL, 1, CDB_CONN_TS_LATE_ACCEPT, 0, &s2));
+        TEST_ASSERT_EQUAL_INT(
+            CDB_E_INVALID_ARG, cdb_conn_create_ts_store(c, "x", 0, CDB_CONN_TS_LATE_ACCEPT, 0, &s2));
+        TEST_ASSERT_EQUAL_INT(
+            CDB_E_INVALID_ARG, cdb_conn_create_ts_store(c, "x", 1, (cdb_conn_ts_late_mode)99, 0, &s2));
+        TEST_ASSERT_EQUAL_INT(
+            CDB_E_INVALID_ARG, cdb_conn_create_ts_store(c, "x", 1, CDB_CONN_TS_LATE_ACCEPT, 0, NULL));
+    }
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.precision = CDB_TS_MILLIS;
+    cfg.nfields = 1;
+    cfg.fields[0].id = 1;
+    cfg.fields[0].type = CDB_TYPE_F64;
+
+    /* NULL / zero-length args: fail-closed, *series left 0. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(NULL, "m", 1, "s", 1, &cfg, &series));
+    TEST_ASSERT_EQUAL_UINT64(0, series);
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, NULL, 1, "s", 1, &cfg, &series));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, "m", 0, "s", 1, &cfg, &series));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, "m", 1, NULL, 1, &cfg, &series));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, "m", 1, "s", 0, &cfg, &series));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, "m", 1, "s", 1, NULL, &series));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_conn_create_ts_series(c, "m", 1, "s", 1, &cfg, NULL));
+
+    /* nfields 0 and over-bound: fail-closed. */
+    {
+        cdb_conn_ts_config bad = cfg;
+        bad.nfields = 0;
+        TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                              cdb_conn_create_ts_series(c, "m", 1, "s", 1, &bad, &series));
+        bad.nfields = (uint16_t)(CDB_CONN_TS_MAX_FIELDS + 1u);
+        TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                              cdb_conn_create_ts_series(c, "m", 1, "s", 1, &bad, &series));
+    }
+
+    /* Precision out of range: fail-closed. */
+    {
+        cdb_conn_ts_config bad = cfg;
+        bad.precision = (uint8_t)(CDB_TS_NANOS + 1u);
+        TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                              cdb_conn_create_ts_series(c, "m", 1, "s", 1, &bad, &series));
+    }
+
+    /* Nonexistent store: fail-closed NOT_FOUND, *series left 0. */
+    series = 9;
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND,
+                          cdb_conn_create_ts_series(c, "nope", 4, "s", 1, &cfg, &series));
+    TEST_ASSERT_EQUAL_UINT64(0, series);
+
+    close_c(c);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -904,6 +1040,8 @@ int main(void)
     RUN_TEST(test_exec_bad_optional_literal);
     RUN_TEST(test_create_table_failclosed);
     RUN_TEST(test_create_vector_failclosed);
+    RUN_TEST(test_create_ts_series);
+    RUN_TEST(test_create_ts_series_failclosed);
     RUN_TEST(test_create_in_tx_rejected);
     return UNITY_END();
 }

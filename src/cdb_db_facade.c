@@ -1064,3 +1064,102 @@ cdb_status cdb_conn_link_type_id(cdb_conn *c, const char *name, size_t len, uint
     }
     return CDB_OK;
 }
+
+/* Compile-time mirror checks: the public field bound and late-mode values must
+ * track the engine's. */
+typedef char cdb_conn_ts_maxfields_mirror[(CDB_CONN_TS_MAX_FIELDS == CDB_TS_MAX_FIELDS) ? 1 : -1];
+typedef char cdb_conn_ts_late_mirror[((int)CDB_CONN_TS_LATE_ACCEPT == (int)CDB_TS_LATE_ACCEPT
+                                       && (int)CDB_CONN_TS_LATE_WITHIN == (int)CDB_TS_LATE_WITHIN
+                                       && (int)CDB_CONN_TS_LATE_REJECT == (int)CDB_TS_LATE_REJECT
+                                       && (int)CDB_CONN_TS_LATE_HOLD == (int)CDB_TS_LATE_HOLD)
+                                          ? 1
+                                          : -1];
+
+cdb_status cdb_conn_create_ts_store(cdb_conn *c, const char *name, size_t len,
+                                    cdb_conn_ts_late_mode late_mode, int64_t lateness,
+                                    uint64_t *store)
+{
+    if (store != NULL) {
+        *store = 0;
+    }
+    if (c == NULL || !c->open || name == NULL || len == 0 || store == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    switch (late_mode) {
+    case CDB_CONN_TS_LATE_ACCEPT:
+    case CDB_CONN_TS_LATE_WITHIN:
+    case CDB_CONN_TS_LATE_REJECT:
+    case CDB_CONN_TS_LATE_HOLD:
+        break;
+    default:
+        return CDB_E_INVALID_ARG; /* unknown late mode: fail-closed */
+    }
+
+    /* Takes the db lock and commits immediately; the engine rejects being inside
+     * a transaction. The mirror assert above lets the enum map 1:1. */
+    return cdb_ts_create(&c->db, name, len, (unsigned)late_mode, lateness, store);
+}
+
+cdb_status cdb_conn_create_ts_series(cdb_conn *c, const char *store, size_t store_len,
+                                     const char *name, size_t name_len,
+                                     const cdb_conn_ts_config *cfg, uint64_t *series)
+{
+    cdb_ts_def def;
+    uint64_t store_id = 0;
+    int found = 0, created = 0;
+    cdb_status st;
+    uint16_t i;
+
+    if (series != NULL) {
+        *series = 0;
+    }
+    if (c == NULL || !c->open || store == NULL || store_len == 0 || name == NULL
+        || name_len == 0 || cfg == NULL || series == NULL) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (cfg->nfields == 0u || cfg->nfields > CDB_TS_MAX_FIELDS) {
+        return CDB_E_INVALID_ARG; /* bounded, fail-closed */
+    }
+    if (cfg->precision > CDB_TS_NANOS) {
+        return CDB_E_INVALID_ARG; /* unknown precision: fail-closed */
+    }
+
+    st = cdb_db_find_store(&c->db, store, store_len, &store_id, &found);
+    if (st != CDB_OK) {
+        return st;
+    }
+    if (!found) {
+        return CDB_E_NOT_FOUND; /* fail-closed: no such store */
+    }
+
+    memset(&def, 0, sizeof def);
+    def.precision = cfg->precision;
+    def.window = cfg->window;
+    def.change_of_value = cfg->change_of_value;
+    def.nfields = cfg->nfields;
+    for (i = 0; i < cfg->nfields; i++) {
+        def.fields[i].id = cfg->fields[i].id;
+        def.fields[i].type = cfg->fields[i].type;
+    }
+
+    /* cdb_ts_series creates the series inside a transaction (and takes the db
+     * lock itself). Hold the lock across begin+series+commit so the whole run is
+     * atomic against other sessions; the re-entrant lock makes the inner takes
+     * no-ops, honoring the whole-call-under-lock rule. */
+    cdb_db_lock(&c->db);
+    st = cdb_tx_begin(&c->db, CDB_DURABILITY_DEFAULT);
+    if (st == CDB_OK) {
+        st = cdb_ts_series(&c->db, store_id, name, name_len, NULL, 0, &def, series, &created);
+        if (st == CDB_OK) {
+            st = cdb_tx_commit(&c->db);
+        } else {
+            cdb_tx_abort(&c->db);
+        }
+    }
+    cdb_db_unlock(&c->db);
+    (void)created;
+    if (st != CDB_OK) {
+        *series = 0;
+    }
+    return st;
+}
