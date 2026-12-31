@@ -2712,9 +2712,27 @@ static cdb_status vec_search_build(cdb_exec_vec_search *vs, cdb_exec_cursor *cur
         return CDB_OK;
     }
 
-    st = exec_parse_near(vs->near_wire, vs->near_len, &qval, &qlen);
-    if (st != CDB_OK)
-        return st;
+    if (vs->near_wire != NULL && vs->near_len >= 1
+        && vs->near_wire[0] == CDB_QUERY_EXPR_LITERAL) {
+        /* Hot path: an inlined vector literal (bounds-checked, fail-closed). */
+        st = exec_parse_near(vs->near_wire, vs->near_len, &qval, &qlen);
+        if (st != CDB_OK)
+            return st;
+    } else {
+        /* #199: a bound-param near -- resolve it against the query's typed params
+         * (never interpolated into text) via the shared evaluator, which reads
+         * ctx->params. Fail closed unless the resolved value is a vector; its
+         * encoded bytes outlive the query (cdb_query_bind copied them in). */
+        cdb_value nearv;
+        size_t consumed = 0;
+        st = cdb_eval_expr_wire(&cur->eval_ctx, vs->near_wire, vs->near_len, &nearv, &consumed);
+        if (st != CDB_OK)
+            return st;
+        if (nearv.type != CDB_TYPE_VECTOR || nearv.start == NULL || nearv.encoded_len == 0)
+            return CDB_E_INVALID_ARG;
+        qval = nearv.start;
+        qlen = nearv.encoded_len;
+    }
 
     avail = (cur->arena.cap > cur->arena.used) ? (cur->arena.cap - cur->arena.used) : 0;
     cap = avail / sizeof(cdb_vec_hit);

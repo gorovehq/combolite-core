@@ -400,6 +400,131 @@ static void test_create_vector(void)
     close_c(c);
 }
 
+/* Builds a BINARY value wrapping an encoded F32 vector -- the vec_insert payload
+ * shape (the proc reads it with reg_get_str, then decodes the vector). */
+static void build_vec_binary_param(cdb_value *out, uint8_t *bin_buf, size_t bin_cap,
+                                   uint8_t *vec_buf, size_t vec_cap, const float *f, uint32_t dims)
+{
+    cdb_value_writer w;
+    size_t vlen, blen;
+    cdb_value_writer_init(&w, vec_buf, vec_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_write_vector(&w, CDB_VEC_F32, dims, f));
+    vlen = cdb_value_writer_len(&w);
+    cdb_value_writer_init(&w, bin_buf, bin_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_write_binary(&w, vec_buf, vlen));
+    blen = cdb_value_writer_len(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_read(bin_buf, blen, CDB_ORDER_LITTLE, out));
+    out->start = bin_buf;
+    out->encoded_len = blen;
+}
+
+/* Builds a raw encoded F32 vector VALUE -- the near-query embedding shape bound to
+ * VectorSearch(... near: $0). */
+static void build_vec_value_param(cdb_value *out, uint8_t *buf, size_t cap, const float *f,
+                                  uint32_t dims)
+{
+    cdb_value_writer w;
+    size_t len;
+    cdb_value_writer_init(&w, buf, cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_write_vector(&w, CDB_VEC_F32, dims, f));
+    len = cdb_value_writer_len(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_read(buf, len, CDB_ORDER_LITTLE, out));
+    out->start = buf;
+    out->encoded_len = len;
+}
+
+/* ---- #199 / ADR-0046: VectorSearch `near:` accepts a BOUND PARAMETER, so a facade
+ * consumer can run semantic search with a RUNTIME query embedding (the only lane it
+ * has: there is no inline vector-literal grammar, and bound params are never
+ * interpolated into text). Insert three vectors through the facade, then bind the
+ * query embedding to `near: $0` and assert the nearest hit is the one aligned with
+ * the query. A non-vector bound near fails closed.
+ *
+ * Before the fix the bound-param near reached exec as a param-ref expr and
+ * exec_parse_near returned CDB_E_UNSUPPORTED. Under CDB_FACADE_EXEC_CHAOS the
+ * vec_insert mutations are skipped, so the search finds 0 rows -> `has` is 0 -> the
+ * binary fails -> the WILL_FAIL chaos twin passes, proving the writes are run. ---- */
+static void test_facade_vecsearch_near_param(void)
+{
+    cdb_conn *c = open_c();
+    cdb_conn_vec_config cfg;
+    uint64_t id = 0;
+    cdb_query_error err;
+    cdb_query *q = NULL;
+    int has = 0;
+    int i;
+    static const float vs_f[3][4] = {{1.f, 0.f, 0.f, 0.f},
+                                     {0.f, 1.f, 0.f, 0.f},
+                                     {0.9f, 0.1f, 0.f, 0.f}};
+    static const float qv[4] = {0.f, 1.f, 0.f, 0.f}; /* matches vector #2 (entry 2) */
+    uint8_t vbuf[128];
+    uint8_t bbuf[192];
+    cdb_value pv;
+    const char *ins = "vec_insert INTO VECTORS (\"emb\", $0);";
+    const char *sel = "SELECT Field(\"$entry_id\") FROM VectorSearch(Scan(\"emb\"), "
+                      "field: \"$vector\", near: $0, k: 3);";
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.elem = CDB_VEC_F32;
+    cfg.dims = 4;
+    cfg.measure = CDB_CONN_VEC_COSINE;
+    cfg.model = "stub";
+    cfg.model_len = 4;
+    cfg.model_version = "v1";
+    cfg.model_version_len = 2;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_create_vector(c, "emb", 3, &cfg, &id));
+
+    for (i = 0; i < 3; i++) {
+        cdb_value p;
+        memset(&err, 0, sizeof err);
+        build_vec_binary_param(&p, bbuf, sizeof bbuf, vbuf, sizeof vbuf, vs_f[i], 4);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_exec(c, ins, strlen(ins), &p, 1, &err),
+                                      err.message);
+    }
+
+    /* The fix: near as a bound vector param. */
+    build_vec_value_param(&pv, vbuf, sizeof vbuf, qv, 4);
+    memset(&err, 0, sizeof err);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(CDB_OK, cdb_conn_query(c, sel, strlen(sel), &q, &err),
+                                  err.message);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_bind(q, 0, NULL, 0, &pv));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_next(q, &has));
+    TEST_ASSERT_TRUE(has); /* before the fix: cdb_query_next returned CDB_E_UNSUPPORTED */
+    {
+        const void *data = NULL;
+        size_t len = 0;
+        cdb_value_type kind;
+        cdb_value val;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_column(q, 0, &kind, &data, &len));
+        TEST_ASSERT_NOT_NULL(data);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_read(data, len, CDB_ORDER_LITTLE, &val));
+        TEST_ASSERT_EQUAL_INT64(2, val.as.i64); /* nearest to qv is entry 2 */
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_close(q));
+
+    /* Fail closed: a non-vector bound near is rejected at exec. */
+    {
+        cdb_value sp;
+        uint8_t sbuf[64];
+        cdb_value_writer sw;
+        size_t sl;
+        cdb_query *q2 = NULL;
+        int has2 = 0;
+        cdb_value_writer_init(&sw, sbuf, sizeof sbuf, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_write_string(&sw, "x", 1));
+        sl = cdb_value_writer_len(&sw);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_value_read(sbuf, sl, CDB_ORDER_LITTLE, &sp));
+        sp.start = sbuf;
+        sp.encoded_len = sl;
+        memset(&err, 0, sizeof err);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_query(c, sel, strlen(sel), &q2, &err));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_query_bind(q2, 0, NULL, 0, &sp));
+        TEST_ASSERT_TRUE(cdb_query_next(q2, &has2) != CDB_OK); /* non-vector near, fail closed */
+        (void)cdb_query_close(q2);
+    }
+    close_c(c);
+}
+
 /* ---- ADR-0044 / #194: the facade defines a link type and RETURNS its engine-
  * assigned id (the gap: CREATE LINK TYPE via exec cannot), the idempotent lookup
  * recovers the same id, and an edge authored with that id lands in $links.
@@ -770,6 +895,7 @@ int main(void)
     RUN_TEST(test_query_computed_scalar_entry_id);
     RUN_TEST(test_exec_document_ddl_dml);
     RUN_TEST(test_create_vector);
+    RUN_TEST(test_facade_vecsearch_near_param);
     RUN_TEST(test_create_link_type);
     RUN_TEST(test_create_link_type_failclosed);
     RUN_TEST(test_facade_traverse_readback);
