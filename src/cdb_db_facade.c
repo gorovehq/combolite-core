@@ -345,8 +345,19 @@ cdb_status cdb_conn_open(cdb_conn **out, const cdb_env *env, const char *base,
      * The engine resolves the URI at open (built-in env:// provider, or a C-API
      * key_provider the facade does not expose). Fail-closed on the owned copy. */
     if (local.master_key_uri != NULL) {
-        size_t mk_len = strlen(local.master_key_uri) + 1u;
-        char *mk = (char *)facade_alloc(c, mk_len);
+        size_t mk_len;
+        char *mk;
+        /* Allow-list env:// (ADR-0049): the facade resolves keys only through the
+         * built-in env provider. The file:// dev provider is rejected fail-closed
+         * here (rather than accepted with a warning as the engine would), and the
+         * KMS key_provider hook is deliberately not exposed. */
+        if (strncmp(local.master_key_uri, "env://", 6) != 0) {
+            facade_free_owned(c);
+            free(c);
+            return CDB_E_SECURITY;
+        }
+        mk_len = strlen(local.master_key_uri) + 1u;
+        mk = (char *)facade_alloc(c, mk_len);
         if (c->alloc_failed) {
             facade_free_owned(c);
             free(c);
@@ -1205,6 +1216,12 @@ cdb_status cdb_conn_create_enclave(cdb_conn *c, const char *key_ref, size_t key_
      * (CDB_ENCLAVE_KEYREF_MAX). */
     if (memchr(key_ref, '\0', key_ref_len) != NULL) {
         return CDB_E_INVALID_ARG;
+    }
+    /* Allow-list env:// (ADR-0049), as for the master key: the file:// dev provider
+     * and any other scheme are rejected fail-closed. key_ref_len >= 6 makes the
+     * 6-byte compare in-bounds without relying on the caller's NUL. */
+    if (key_ref_len < 6u || memcmp(key_ref, "env://", 6u) != 0) {
+        return CDB_E_SECURITY;
     }
     return cdb_db_create_enclave(&c->db, key_ref, rotate_interval, rotate_overdue, out);
 }

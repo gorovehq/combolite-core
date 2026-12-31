@@ -186,11 +186,42 @@ static void test_facade_enclave_guards(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_close(c));
 }
 
+/* Fail-closed: the facade resolves keys only through env:// (ADR-0049). A file://
+ * (dev) or any other scheme is rejected -- at open for the master key, and at
+ * create for an enclave key_ref -- rather than accepted with a warning. */
+static void test_facade_enclave_scheme_allowlist(void)
+{
+    cdb_conn *c = NULL;
+    cdb_conn_config cfg;
+    uint64_t enc = 0u;
+
+    /* file:// master key: rejected before the database is opened, no handle escapes. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.create = 1;
+    cfg.master_key_uri = "file:///tmp/does-not-matter";
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_conn_open(&c, &env, base, &cfg));
+    TEST_ASSERT_NULL(c);
+
+    /* Any non-env scheme is likewise refused. */
+    cfg.master_key_uri = "vault://secret/k";
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_conn_open(&c, &env, base, &cfg));
+    TEST_ASSERT_NULL(c);
+
+    /* env:// master opens; a file:// enclave key_ref is then rejected fail-closed. */
+    c = open_conn(1, "env://CDB_FENC_MK");
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY,
+                          cdb_conn_create_enclave(c, "file:///tmp/k", strlen("file:///tmp/k"), 0u,
+                                                  0u, &enc));
+    TEST_ASSERT_EQUAL_UINT64(0u, enc);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_conn_close(c));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_facade_enclave_roundtrip);
     RUN_TEST(test_facade_enclave_no_key_failclosed);
     RUN_TEST(test_facade_enclave_guards);
+    RUN_TEST(test_facade_enclave_scheme_allowlist);
     return UNITY_END();
 }

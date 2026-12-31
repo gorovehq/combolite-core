@@ -31,6 +31,12 @@ enclave surface.
   function pointer, not a facade concern), selecting AES-256-GCM at rest. **Security:** the URI
   references a secret; a real key is never inlined, logged, or placed in the handle's debug
   surface. Without it, every enclave call fails closed (`CDB_E_SECURITY`).
+  **Scheme allow-list (security audit hardening):** the facade accepts **only** `env://` for both
+  `master_key_uri` and the enclave `key_ref` — the engine's `file://` dev provider (accepted with
+  a stderr warning when `is_production` is unset, which the facade cannot set) and any other scheme
+  are rejected fail-closed (`CDB_E_SECURITY`) at the facade boundary, so a facade consumer cannot
+  silently use a weak key source. A master-key scheme check in `cdb_conn_open` runs before the
+  database is opened (no handle escapes); the `key_ref` check is in `cdb_conn_create_enclave`.
 - **Typed authoring primitives (gaps 2 + 3):** add three thin facade entry points, the same
   category as `cdb_table_create` / `cdb_vec_create` (id-returning, no clean CMBQL grammar):
   `cdb_conn_create_enclave` (returns the new id — id capture), `cdb_conn_open_enclave`, and
@@ -58,9 +64,16 @@ enclave surface.
   guards: no master key → `CDB_E_SECURITY`; store in an unopened enclave → `CDB_E_SECURITY`;
   null/zero args → `CDB_E_INVALID_ARG`. Red→green via `CDB_FACADE_EXEC_CHAOS` (INSERT skipped →
   the enclave-open read finds 0 of 1).
+- **Security audit (PR #208):** an independent appsec review returned APPROVE, no High/Critical.
+  It confirmed clean secret handling (no logging of the URI or key bytes, CWE-532), no
+  use-after-free of the owned URI copy (consumed only at open; the engine stashes `key_provider`/
+  `ctx`, not the URI — CWE-416), and complete fail-closed coverage. Two Low items: **F2** (facade
+  could not reject `file://`/weak key sources) is **fixed here** by the `env://` allow-list above;
+  **F1** (the engine does not zeroize `db->master_key` on a *failed* `open_db` — pre-existing, now
+  reachable from the facade) is filed as an engine follow-up, not a merge blocker.
 - **Scope:** document model only (the engine's current enclave membership); rotate/compact/drop
   and a non-document enclave store are future work. The `key_provider` function-pointer path (KMS)
-  is deliberately not on the facade; `env://` is the dev provider. Additive config field + new
-  symbols; no ABI break to existing fields. **Binding note:** studio `binding.py` and selfdoc
+  is deliberately not on the facade; `env://` is the only accepted scheme. Additive config field +
+  new symbols; no ABI break to existing fields. **Binding note:** studio `binding.py` and selfdoc
   `facade.py` mirror `cdb_conn_config` — both gain the trailing `master_key_uri` field (done in the
   selfdoc S4c consumer slice; studio follows if/when it exercises enclaves).
