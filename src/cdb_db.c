@@ -2448,6 +2448,24 @@ static void cleanup_concurrency(cdb_db *db)
     destroy_mutex(db, &db->mutex);
 }
 
+/* Stop the background threads (worker pool + responder) without destroying the
+ * condition/mutex objects. cdb_db_close reaches its normal thread-teardown point
+ * (after the coordinator reconciliation) only on its success paths; its error
+ * early-returns -- a failed in-tx abort, a failed hold-all, a failed reconcile --
+ * returned BEFORE that point, leaving the responder thread running and outliving
+ * the cdb_db (#204: ~3-7% teardown SIGSEGV under CDB_CONCURRENT=ON after a
+ * multi-open-then-exit, a heartbeat thread faulting on reclaimed state). Call
+ * this on every such error exit so no background thread ever outlives its db.
+ * Both calls are idempotent (worker pool guards on nthreads, the responder on
+ * hb_running), so the later cleanup_concurrency / normal teardown is a no-op if
+ * already run. The db lock must NOT be held (matches the normal teardown, which
+ * unlocks before joining). */
+static void close_stop_threads(cdb_db *db)
+{
+    cdb_worker_pool_destroy(&db->workers);
+    stop_heartbeat_thread(db);
+}
+
 static cdb_status heartbeat(cdb_db *db)
 {
     cdb_status s = beat_only(db);
@@ -4485,6 +4503,7 @@ cdb_status cdb_db_close(cdb_db *db)
     }
     if (db->in_tx && (s = cdb_tx_abort(db)) != CDB_OK) {
         db_unlock(db);
+        close_stop_threads(db); /* #204: no responder thread outlives this error exit */
         return s;
     }
     /* The last to close holds coord/lock and every slot, so no process joins
@@ -4492,6 +4511,7 @@ cdb_status cdb_db_close(cdb_db *db)
      * working directory (spec 5.9.5, 14.4.7 rule 7). */
     if ((s = cdb_coord_hold_all(&db->coord, 1, &alone)) != CDB_OK) {
         db_unlock(db);
+        close_stop_threads(db); /* #204: no responder thread outlives this error exit */
         return s;
     }
     if (alone && db->coord.journals_others == 0 && db->fresh)
@@ -4516,6 +4536,7 @@ cdb_status cdb_db_close(cdb_db *db)
         } else if (s != CDB_OK) {
             cdb_coord_release_all(&db->coord);
             db_unlock(db);
+            close_stop_threads(db); /* #204: no responder thread outlives this error exit */
             return s;
         }
     }

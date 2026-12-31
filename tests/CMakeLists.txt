@@ -150,6 +150,10 @@ cdb_add_test(test_colenc)
 cdb_add_test(test_rowgroup)
 cdb_add_test(test_coltable)
 cdb_add_test(test_threads)
+# #204: a failed cdb_db_close must still join the responder thread. The error
+# exit intentionally leaves the db half-closed (orthogonal pre-existing leaks),
+# so leak detection is off here; UAF/SEGV detection stays on.
+cdb_add_test(test_db_close_leak_204 ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 cdb_add_test(test_query)
 cdb_add_test(test_query_cov)
 cdb_add_test(test_wire_writer_edge)
