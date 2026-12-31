@@ -184,6 +184,20 @@ cdb_status cdb_query_write_traverse(cdb_query_writer *w, const char *link_type, 
     return w_u64(w, max_hops);
 }
 
+cdb_status cdb_query_write_timeseries(cdb_query_writer *w, const char *store, size_t len,
+                                      uint64_t series, int64_t from_ts, int64_t to_ts)
+{
+    cdb_status s;
+    if (store == NULL && len != 0)
+        return (w->error = CDB_E_INVALID_ARG);
+    if (to_ts < from_ts)
+        return (w->error = CDB_E_INVALID_ARG); /* empty/invalid range: fail-closed */
+    if ((s = w_byte(w, CDB_QUERY_NODE_TIMESERIES)) != CDB_OK || (s = w_str(w, store, len)) != CDB_OK
+        || (s = w_u64(w, series)) != CDB_OK || (s = w_u64(w, (uint64_t)from_ts)) != CDB_OK)
+        return s;
+    return w_u64(w, (uint64_t)to_ts);
+}
+
 cdb_status cdb_query_write_text_search(cdb_query_writer *w, uint8_t mode, uint64_t limit,
                                        const char *query, size_t query_len, size_t n_fields)
 {
@@ -489,6 +503,17 @@ static cdb_status skip_node_d(const uint8_t **p, const uint8_t *end, size_t dept
         const char *name;
         size_t len;
         return r_str(p, end, &name, &len);
+    }
+    case CDB_QUERY_NODE_TIMESERIES: {
+        const char *name;
+        size_t len;
+        uint64_t series, from_u, to_u;
+        s = r_str(p, end, &name, &len);
+        if (s != CDB_OK)
+            return s;
+        if ((s = r_u64(p, end, &series)) != CDB_OK || (s = r_u64(p, end, &from_u)) != CDB_OK)
+            return s;
+        return r_u64(p, end, &to_u);
     }
     case CDB_QUERY_NODE_FILTER: {
         s = skip_node_d(p, end, depth + 1);
@@ -888,6 +913,20 @@ cdb_status cdb_query_read_node(const uint8_t **p, const uint8_t *end, cdb_query_
     node->tag = tag;
     switch (tag) {
     case CDB_QUERY_NODE_SCAN: return r_str(p, end, &node->as.scan.name, &node->as.scan.name_len);
+    case CDB_QUERY_NODE_TIMESERIES: {
+        uint64_t from_u = 0, to_u = 0;
+        s = r_str(p, end, &node->as.timeseries.store, &node->as.timeseries.store_len);
+        if (s != CDB_OK)
+            return s;
+        if ((s = r_u64(p, end, &node->as.timeseries.series)) != CDB_OK
+            || (s = r_u64(p, end, &from_u)) != CDB_OK || (s = r_u64(p, end, &to_u)) != CDB_OK)
+            return s;
+        node->as.timeseries.from_ts = (int64_t)from_u;
+        node->as.timeseries.to_ts = (int64_t)to_u;
+        if (node->as.timeseries.to_ts < node->as.timeseries.from_ts)
+            return CDB_E_INVALID_ARG; /* fail-closed on a bad range */
+        return CDB_OK;
+    }
     case CDB_QUERY_NODE_FILTER: {
         node->as.filter.input_wire = *p;
         s = cdb_query_skip_node(p, end);
